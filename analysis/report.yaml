@@ -1,0 +1,64 @@
+# Presentation settings of the comparative report. Editing this file never changes
+# run data, scores, tokens or prices: it only decides what the report shows and how.
+schema_version: 1
+
+# Harnesses shown in the selector and comparative charts. Other harnesses
+# remain in the downloadable data.
+primary_agents:
+  - claude_code
+  - codex
+  - antigravity
+
+# Models left out of every table, figure and CSV. Their runs stay on disk untouched
+# and are listed under "Excluded runs" with the reason given here.
+excluded_models:
+  gemini-3.8-flash-high: Lightweight model trial outside the comparison
+  gemini-4-hydrogen: Model excluded from the published comparison
+
+# Fixed order in the selector, including models that have no measured runs.
+# Models from one provider share its color across harnesses.
+series_order:
+  - claude_code/claude-fable-5-2
+  - claude_code/claude-fable-5-1
+  - claude_code/claude-opus-5-5
+  - claude_code/claude-sonnet-5-5
+  - codex/gpt-6.2-astra
+  - codex/gpt-6-astra
+  - codex/gpt-6.1-sol
+  - codex/gpt-6.1-terra
+  - codex/gpt-6-luna
+  - antigravity/gemini-4-carbon
+  - antigravity/gemini-4-neon
+  - antigravity/gemini-4-argon
+
+hidden_by_default:
+  - codex/gpt-6-luna
+  - antigravity/gemini-4-argon
+
+# Applies only while the provider interruption is unresolved.
+awaiting_continuation:
+  20261123T002747-80a8a39a1562: The provider interrupted this GTOC 11 run on C2 and both continuations. Its best valid score was 3,911.8707 points with 2 h 53 min left of 8 h. It will enter the comparison once completed.
+
+agent_names:
+  claude_code: Claude Code
+  codex: Codex
+  antigravity: Antigravity
+  swe_agent: SWE-agent
+  openhands: OpenHands
+  mini_swe_agent: mini-SWE-agent
+
+model_names:
+  claude-opus-5-5: Opus 5.5
+  claude-sonnet-5-5: Sonnet 5.5
+  claude-fable-5-2: Fable 5.2
+  claude-fable-5-1: Fable 5.1
+  gpt-6.2-astra: GPT-6.2 Astra
+  gpt-6-astra: GPT-6 Astra
+  gpt-6.1-sol: GPT-6.1 Sol
+  gpt-6.1-terra: GPT-6.1 Terra
+  gpt-6-luna: GPT-6 Luna
+  gemini-4-neon: Gemini 4 Neon
+  gemini-4-carbon: Gemini 4 Carbon
+  gemini-4-argon: Gemini 4 Argon
+  gemini-4-argon-high: Gemini 4 Argon
+  gemini-3.8-flash-high: Gemini 3.8 Flash

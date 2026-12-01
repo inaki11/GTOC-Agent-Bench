@@ -4,6 +4,7 @@ import socket
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -54,7 +55,12 @@ def fake_binary(tmp_path, monkeypatch):
         + """
 import json,sys
 from http.server import BaseHTTPRequestHandler,HTTPServer
-config=json.load(open(sys.argv[sys.argv.index('-config')+1]))
+from pathlib import Path
+import yaml
+config_path=Path(sys.argv[sys.argv.index('-config')+1])
+config=json.loads(config_path.read_text())
+config['server']['server-id']='synthetic-server'
+config_path.write_text(yaml.safe_dump(config))
 key=config['access']['api-keys'][0]
 class Handler(BaseHTTPRequestHandler):
  def log_message(self,*args): pass
@@ -142,6 +148,22 @@ def test_private_profile_cannot_run_twice(profile, fake_binary):
             ag.AntigravityCredential(profile.directory.parent, "test")
     finally:
         first.close()
+
+
+def test_bridge_config_rewrite_does_not_break_next_start(profile, fake_binary):
+    original = (profile.directory / "proxy.yaml").read_bytes()
+    for _ in range(2):
+        credential = ag.AntigravityCredential(profile.directory.parent, "test")
+        try:
+            work = Path(credential.config_directory.name)
+            config = yaml.safe_load((work / "proxy.yaml").read_text())
+            assert config["server"]["server-id"] == "synthetic-server"
+            assert work.stat().st_mode & 0o777 == 0o700
+            assert (work / "proxy.yaml").stat().st_mode & 0o777 == 0o600
+            assert (profile.directory / "proxy.yaml").read_bytes() == original
+        finally:
+            credential.close()
+        assert not work.exists()
 
 
 def test_known_legacy_proxy_policy_migrates_without_changing_account(profile, fake_binary):

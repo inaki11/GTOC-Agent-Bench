@@ -11,8 +11,8 @@ import zipfile
 from pathlib import Path
 from urllib.request import urlopen
 
-URL = "https://files.pythonhosted.org/packages/55/74/fe20c9b0301c9fd3fdaf4f4f92ed43fd3f1ab59c7c6b64ebbc793ec04578/google_antigravity-0.1.23-py3-none-manylinux_2_17_aarch64.musllinux_1_1_aarch64.whl"
-SHA256 = "17b2d26575ef168bb3ccd74ddf39ebfe4c528ea426e4bedee8621ea7a41cf527"
+URL = "https://files.pythonhosted.org/packages/3d/2b/8ae68143e638cd7ac4db9824cc9b0fb6036b2ad92f8a15c4467602d53dfd/google_antigravity-0.1.24-py3-none-manylinux_2_17_aarch64.musllinux_1_1_aarch64.whl"
+SHA256 = "55c95c04b00c417667d37a000931638c23479d0f1fa0fbe6e89abb8c60057cda"
 
 with urlopen(URL, timeout=120) as response:
     archive = response.read(100 * 1024**2)

@@ -1,4 +1,4 @@
-# Update an existing scientific/agent profile without replacing its runtimes.
+# Update an existing scientific/agent profile and refresh Antigravity if installed.
 ARG BASE_IMAGE=gtoc-bench:phase1-cpu
 FROM ${BASE_IMAGE}
 USER root
@@ -9,10 +9,17 @@ COPY environments/science-source.lock /opt/science-source.lock
 RUN /opt/conda/bin/python -m pip install --no-cache-dir --require-hashes --no-deps --only-binary=:all: -r /opt/science-tools.lock \
     && PKG_CONFIG_PATH=/opt/conda/lib/pkgconfig /opt/conda/bin/python -m pip install --no-cache-dir --require-hashes --no-deps --no-build-isolation -r /opt/science-source.lock \
     && /opt/conda/bin/python -m pip freeze > /opt/science-pip.txt
+RUN rm -rf /opt/gtoc/src
 COPY src/ /opt/gtoc/src/
 COPY problems/ /opt/gtoc/problems/
 COPY environments/swe-tools/ /opt/gtoc/environments/swe-tools/
 COPY environments/agents.lock.json environments/providers.lock.json /opt/gtoc/environments/
+COPY environments/antigravity.lock /opt/antigravity.lock
+COPY environments/install-antigravity-runtime.py /opt/install-antigravity-runtime.py
+RUN if [ -x /opt/antigravity-python/bin/python ]; then \
+    /opt/antigravity-python/bin/pip install --no-cache-dir --require-hashes -r /opt/antigravity.lock \
+    && /opt/antigravity-python/bin/pip freeze > /opt/antigravity-installed.txt \
+    && /opt/antigravity-python/bin/python /opt/install-antigravity-runtime.py; fi
 COPY environments/judge-checks/ /opt/gtoc/environments/judge-checks/
 COPY environments/finalize-image.py /opt/gtoc/environments/finalize-image.py
 RUN /opt/conda/bin/python /opt/gtoc/environments/finalize-image.py \

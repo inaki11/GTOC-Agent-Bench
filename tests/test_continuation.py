@@ -52,6 +52,7 @@ def parent_run(tmp_path):
             "type": "session_meta",
             "payload": {
                 "id": session,
+                "timestamp": "2026-11-17T05:30:20Z",
                 "cwd": "/workspace",
                 "cli_version": config["agent"]["version"],
                 "model_provider": "bench",
@@ -97,6 +98,86 @@ def test_resume_preserves_parent_and_budget_without_executing_workspace(tmp_path
         runner.pool.shutdown()
     command, _ = launch_spec(restored, str(run / "workspace"), session)
     assert command[:4] == ["codex", "exec", "resume", session]
+
+
+def test_native_codex_auth_migration_is_explicit_and_preserves_budget(tmp_path):
+    import copy
+
+    parent, cfg, session = parent_run(tmp_path)
+    manifest = json.loads((parent / "manifest.json").read_text())
+    manifest["config"]["provider"] = {
+        "id": "openai",
+        "protocol": "responses",
+        "auth_method": "chatgpt",
+        "base_url": "https://api.openai.com/v1",
+    }
+    write_json(parent / "manifest.json", manifest)
+    RunStore(parent).integrity()
+    config = copy.deepcopy(cfg)
+    config["provider"] = {
+        "id": "openai",
+        "protocol": "responses",
+        "auth_method": "codex_subscription",
+        "profile": "new",
+    }
+    with pytest.raises(ValueError, match="preserve provider"):
+        create_continuation(parent, config, tmp_path)
+    child = create_continuation(parent, config, tmp_path, native_codex_auth=True)
+    lineage = json.loads((child / "continuation.json").read_text())
+    assert lineage["session_id"] == session
+    assert lineage["provider_changes"]["authentication_route"]["explicit_override"]
+    assert json.loads((child / "launch.json").read_text())["budget"] == {
+        "wall_seconds": 70,
+        "token_limit": 600,
+    }
+
+
+def test_native_codex_checkpoint_survives_another_continuation(tmp_path):
+    import hashlib
+
+    from gtoc_bench.budget import Budget
+    from gtoc_bench.codex_native import NativeCodex
+
+    parent, config, session = parent_run(tmp_path)
+    config["provider"] = {
+        "id": "openai",
+        "protocol": "responses",
+        "auth_method": "codex_subscription",
+        "profile": "new",
+        "auth_dir": str(tmp_path / "private"),
+    }
+    manifest = json.loads((parent / "manifest.json").read_text())
+    manifest["config"] = public_config(config)
+    write_json(parent / "manifest.json", manifest)
+    data = (parent / "workspace/.codex/sessions/2026/rollout.jsonl").read_bytes()
+    target = parent / "native-client/session.jsonl"
+    target.parent.mkdir()
+    target.write_bytes(data)
+    write_json(
+        parent / "native-session.json",
+        {
+            "session_id": session,
+            "session_file": "native-client/session.jsonl",
+            "session_sha256": hashlib.sha256(data).hexdigest(),
+            "session_location": "host",
+            "credentials_included": False,
+        },
+    )
+    RunStore(parent).integrity()
+    child = create_continuation(parent, config, tmp_path)
+    assert (child / "recovered-native-session.jsonl").read_bytes() == data
+    native = NativeCodex(config, RunStore(child), Budget(70), "gtoc-test")
+    try:
+        imported = native.restored_session(child)
+        assert imported.is_relative_to(native.home / "sessions")
+        assert imported.name.startswith("rollout-") and imported.name.endswith(session + ".jsonl")
+        assert imported.read_bytes() == data
+        # A changed recovery artifact must fail before the official client starts.
+        (child / "recovered-native-session.jsonl").write_bytes(data + b" ")
+        with pytest.raises(ValueError, match="session changed"):
+            native.restored_session(child)
+    finally:
+        native.close()
 
 
 def test_resume_respects_the_sealed_provider_not_before_and_keeps_remaining_budget(tmp_path):
@@ -218,6 +299,37 @@ def test_workspace_recovery_rejects_tampering_or_resource_changes(tmp_path, chan
         create_continuation(parent, config, tmp_path, workspace_only=True)
 
 
+def test_explicit_workspace_override_preserves_budget_parent_and_records_change(tmp_path):
+    parent, config = workspace_parent(tmp_path, "claude_code")
+    before = (parent / "integrity.json").read_bytes()
+    previous_limit = config["hardware"]["workspace_gb"]
+    config["hardware"]["workspace_gb"] = 16
+    with pytest.raises(ValueError, match="hardware"):
+        create_continuation(parent, config, tmp_path, workspace_only=True)
+    child = create_continuation(parent, config, tmp_path, workspace_only=True, workspace_gb=16)
+    restored = json.loads((child / "launch.json").read_text())
+    lineage = json.loads((child / "continuation.json").read_text())
+    assert restored["budget"] == {"wall_seconds": 70, "token_limit": 600}
+    assert restored["hardware"]["workspace_gb"] == 16
+    assert lineage["resource_changes"]["workspace_gb"] == {
+        "before": previous_limit,
+        "after": 16,
+        "explicit_override": True,
+    }
+    assert not lineage["homogeneous_resources"]
+    assert not lineage["independent_run"]
+    assert (parent / "integrity.json").read_bytes() == before
+    assert (child / "workspace/search.py").read_bytes() == (
+        parent / "workspace/search.py"
+    ).read_bytes()
+
+
+def test_workspace_override_cannot_admit_a_checkpoint_that_already_exceeds_it(tmp_path):
+    parent, config = workspace_parent(tmp_path, "claude_code")
+    with pytest.raises(ValueError, match="Saved workspace exceeds"):
+        create_continuation(parent, config, tmp_path, workspace_only=True, workspace_gb=1e-10)
+
+
 def antigravity_parent(tmp_path):
     parent, _, _ = parent_run(tmp_path)
     config = load_config(ROOT / "configs/antigravity.yaml")
@@ -280,6 +392,52 @@ def test_completed_attempt_requires_explicit_recovery_and_preserves_original(tmp
     assert json.loads((child / "launch.json").read_text())["budget"]["wall_seconds"] == 70
     assert (parent / "summary.json").read_bytes() == original_summary
     assert (parent / "integrity.json").read_bytes() == original_seal
+
+
+def test_explicit_time_extension_preserves_exhausted_checkpoint_and_accounting(tmp_path):
+    parent, config, session = antigravity_parent(tmp_path)
+    summary = json.loads((parent / "summary.json").read_text())
+    summary.update(
+        state="completed", stop_reason="time_limit", elapsed_seconds=100, remaining_seconds=0
+    )
+    write_json(parent / "summary.json", summary)
+    RunStore(parent).integrity()
+    original = (parent / "summary.json").read_bytes(), (parent / "integrity.json").read_bytes()
+    with pytest.raises(ValueError):
+        create_continuation(parent, config, tmp_path, recovery_reason="Technical recovery")
+    with pytest.raises(ValueError, match="explicit recovery reason"):
+        create_continuation(parent, config, tmp_path, additional_seconds=30)
+    child = create_continuation(
+        parent,
+        config,
+        tmp_path,
+        additional_seconds=30,
+        recovery_reason="Recover measured SDK downtime",
+    )
+    launch = json.loads((child / "launch.json").read_text())
+    lineage = json.loads((child / "continuation.json").read_text())
+    assert launch["budget"] == {"wall_seconds": 30, "token_limit": 600}
+    assert lineage["original_budget"] == config["budget"]
+    assert lineage["prior_elapsed_seconds"] == 100 and lineage["prior_known_tokens"] == 400
+    assert lineage["session_id"] == session
+    assert lineage["budget_extensions"][-1]["additional_seconds"] == 30
+    assert lineage["excluded_from_standard_comparisons"] == "explicit_research_time_extension"
+    assert original == (
+        (parent / "summary.json").read_bytes(),
+        (parent / "integrity.json").read_bytes(),
+    )
+
+
+def test_time_extension_does_not_replenish_exhausted_tokens(tmp_path):
+    parent, config, _ = antigravity_parent(tmp_path)
+    summary = json.loads((parent / "summary.json").read_text())
+    summary.update(remaining_tokens=0)
+    write_json(parent / "summary.json", summary)
+    RunStore(parent).integrity()
+    with pytest.raises(ValueError, match="exhausted"):
+        create_continuation(
+            parent, config, tmp_path, additional_seconds=30, recovery_reason="Technical recovery"
+        )
 
 
 @pytest.mark.parametrize("change", ["header", "transcript", "ambiguous", "resources"])

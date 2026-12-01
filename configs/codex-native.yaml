@@ -1,0 +1,26 @@
+schema_version: 1
+purpose: development
+problem: gtoc12
+agent:
+  id: codex
+  version: 0.164.0
+model:
+  id: gpt-6.1-sol
+  reasoning: max
+provider:
+  id: openai
+  protocol: responses
+  auth_method: codex_subscription
+  profile: default
+environment:
+  image: auto
+hardware:
+  cpus: 32
+  memory_gb: null
+  gpus: auto
+  workspace_gb: 12
+budget:
+  wall_seconds: 3600
+  token_limit: null
+network:
+  policy: docs_and_packages

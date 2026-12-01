@@ -41,6 +41,61 @@ def arguments(value):
     return value["command"], timeout
 
 
+def inside_command(container):
+    return [
+        "docker",
+        "exec",
+        "-i",
+        "--user",
+        "1000:1000",
+        container,
+        "/opt/conda/bin/python",
+        "-s",
+        "-P",
+        "-m",
+        "gtoc_bench.container_tools",
+        "--inside",
+    ]
+
+
+def cli_preflight(container, store):
+    process = subprocess.run(
+        inside_command(container),
+        input=json.dumps(
+            {"command": "/usr/local/bin/gtoc status --json", "timeout_seconds": 30}
+        ).encode(),
+        capture_output=True,
+        timeout=40,
+    )
+    result = json.loads(process.stdout) if process.returncode == 0 else {}
+    if process.returncode or result.get("returncode") != 0:
+        store.write(
+            "native-executor-preflight.json",
+            {
+                "status": "failed",
+                "uid": 1000,
+                "model_turns": 0,
+                "stderr": process.stderr.decode(errors="replace")[-4000:],
+                "output": result.get("output", "")[-4000:],
+            },
+        )
+        raise ValueError("Agent cannot call the benchmark CLI; see native-executor-preflight.json")
+    status = json.loads(result["output"])
+    if status.get("run_id") != store.path.name:
+        raise ValueError("Container executor reached a different benchmark run")
+    store.write(
+        "native-executor-preflight.json",
+        {
+            "status": "passed",
+            "uid": 1000,
+            "model_turns": 0,
+            "benchmark_cli_roundtrip": True,
+            "run_id": status["run_id"],
+            "cpu_limit": status["cpu_limit"],
+        },
+    )
+
+
 def execute_inside(value):
     command, timeout = arguments(value)
     env = {
@@ -155,18 +210,7 @@ def serve(container, audit_path=None, started=None):
                 call_id = uuid.uuid4().hex
                 record("tool_started", call_id=call_id, tool="exec", arguments=params["arguments"])
                 process = subprocess.run(
-                    [
-                        "docker",
-                        "exec",
-                        "-i",
-                        "--user",
-                        "1000:1000",
-                        container,
-                        "/opt/conda/bin/python",
-                        "-m",
-                        "gtoc_bench.container_tools",
-                        "--inside",
-                    ],
+                    inside_command(container),
                     input=json.dumps(params["arguments"]).encode(),
                     capture_output=True,
                     timeout=timeout + 10,

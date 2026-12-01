@@ -117,6 +117,24 @@ def validate_file(path, image, problem="gtoc12"):
 
 
 def auth_command(args):
+    if getattr(args, "device_auth", False) and args.provider != "codex":
+        raise ValueError("--device-auth is supported only by the official Codex login")
+    if args.provider == "codex":
+        from .codex_host import DEFAULT_DIR
+        from .codex_host import auth_command as codex_auth
+
+        if args.auth_action == "models":
+            raise ValueError("Native Codex models are checked by app-server during preflight")
+        if args.auth_action == "login" and (
+            args.enable_plan or args.no_browser or args.port != 1455
+        ):
+            raise ValueError("Native Codex owns login; use --device-auth for a headless server")
+        return codex_auth(
+            args.auth_action,
+            args.auth_dir or DEFAULT_DIR,
+            args.profile,
+            args.device_auth if args.auth_action == "login" else False,
+        )
     if args.provider == "antigravity":
         from .antigravity import auth_command as antigravity_auth
 
@@ -211,10 +229,13 @@ def main(argv=None):
     auth_sub = auth.add_subparsers(dest="auth_action", required=True)
     for action in ("login", "status", "models", "logout"):
         command = auth_sub.add_parser(action)
-        command.add_argument("provider", choices=["chatgpt", "claude", "antigravity"])
+        command.add_argument("provider", choices=["chatgpt", "claude", "codex", "antigravity"])
         command.add_argument("--profile", default="default")
         command.add_argument("--auth-dir")
         if action == "login":
+            command.add_argument(
+                "--device-auth", action="store_true", help="Official Codex device-code login"
+            )
             command.add_argument("--port", type=int, default=1455)
             command.add_argument("--no-browser", action="store_true")
             command.add_argument("--enable-plan", action="store_true")
@@ -223,7 +244,7 @@ def main(argv=None):
                 "--bridge-port", type=int, default=8317, help="Private Antigravity bridge port"
             )
     installer = sub.add_parser("install-agent", help="Install the official pinned host client")
-    installer.add_argument("agent", choices=["claude_code"])
+    installer.add_argument("agent", choices=["claude_code", "codex"])
     provider_installer = sub.add_parser(
         "install-provider", help="Install a checksum-pinned host model bridge"
     )
@@ -261,19 +282,39 @@ def main(argv=None):
         help="Explicit research continuation with a different RAM allocation; preserves time/tokens and records the resource change",
     )
     resume.add_argument(
+        "--workspace-gb",
+        type=float,
+        help="Explicit research continuation with a different workspace allocation; preserves time/tokens and records the resource change",
+    )
+    resume.add_argument(
         "--config",
         help="Optional config for current credentials/image; model and resources must match",
     )
     resume.add_argument("--results", default="results")
     resume.add_argument("--detach", action="store_true")
     resume.add_argument(
+        "--native-codex-auth",
+        action="store_true",
+        help="Explicitly migrate a Codex continuation from delegated ChatGPT OAuth to the official native login; records the transport change",
+    )
+    resume.add_argument(
+        "--native-antigravity-auth",
+        action="store_true",
+        help="Migrate a Parley SDK attempt to the official Antigravity CLI with copied workspace and history",
+    )
+    resume.add_argument(
         "--recovery-reason",
         help="Record an explicit research recovery; can reopen agent_finished with remaining budget, preserving the original result",
     )
     resume.add_argument(
+        "--additional-seconds",
+        type=float,
+        help="Explicit research time extension, requiring --recovery-reason; preserves prior usage and excludes the chain from standard budget comparisons",
+    )
+    resume.add_argument(
         "--workspace-only",
         action="store_true",
-        help="Recover Claude Code or SWE-agent files/history into a new conversation, without a native session",
+        help="Recover supported agent files/history into a new conversation, without a native session",
     )
     worker = sub.add_parser("_worker", help=argparse.SUPPRESS)
     worker.add_argument("run_dir")
@@ -284,7 +325,7 @@ def main(argv=None):
         if name == "status":
             command.add_argument("--json", action="store_true")
     compare = sub.add_parser(
-        "compare", help="Build comparative figures and the historical table from saved evaluations"
+        "compare", help="Build the interactive comparative report from saved evaluations"
     )
     compare.add_argument("--results", default="results")
     compare.add_argument("--output", default="analysis/comparisons/current")
@@ -297,6 +338,25 @@ def main(argv=None):
         help="Filter by the original time budget, including continuations",
     )
     compare.add_argument("--leaderboards", default=str(ROOT / "references/leaderboards"))
+    compare.add_argument(
+        "--report-config",
+        default=str(ROOT / "analysis/report.yaml"),
+        help="Presentation settings: primary harnesses, omitted models, names and colors",
+    )
+    timing = sub.add_parser(
+        "restore-activity",
+        help="Restore verified timing traces to a compact local run for comparison",
+    )
+    timing.add_argument("run_dir")
+    timing.add_argument(
+        "archive", help="Local tar, tar.gz or tar.zst containing the original traces"
+    )
+    timing.add_argument(
+        "--prefix", default="run", help="Run directory inside the tar ('.' for its root)"
+    )
+    timing.add_argument(
+        "--transfer-receipt", help="Verified operator transfer receipt for an unsealed run"
+    )
     inspect_request = sub.add_parser(
         "inspect-request", help="Read a compressed or legacy request as ordinary JSON"
     )
@@ -307,8 +367,12 @@ def main(argv=None):
     inspect_submission = sub.add_parser(
         "inspect-submission", help="Recover the exact bytes of a compressed or legacy candidate"
     )
-    inspect_submission.add_argument("directory", help="The run's submissions/<submission-id> directory")
-    inspect_submission.add_argument("--output", help="Write to a new file instead of standard output")
+    inspect_submission.add_argument(
+        "directory", help="The run's submissions/<submission-id> directory"
+    )
+    inspect_submission.add_argument(
+        "--output", help="Write to a new file instead of standard output"
+    )
     evaluate = sub.add_parser("evaluate")
     evaluate.add_argument("file")
     evaluate.add_argument("--json", action="store_true")
@@ -331,7 +395,10 @@ def main(argv=None):
         if args.command == "auth":
             return auth_command(args)
         if args.command == "install-agent":
-            from .claude_native import install
+            if args.agent == "codex":
+                from .codex_host import install
+            else:
+                from .claude_native import install
 
             print(install())
             return 0
@@ -509,7 +576,11 @@ def main(argv=None):
                         args.results,
                         workspace_only=args.workspace_only,
                         memory_gb=args.memory_gb,
+                        workspace_gb=args.workspace_gb,
                         recovery_reason=args.recovery_reason,
+                        additional_seconds=args.additional_seconds,
+                        native_codex_auth=args.native_codex_auth,
+                        native_antigravity_auth=args.native_antigravity_auth,
                     )
                 else:
                     path = create_run(load_config(args.config), args.results)
@@ -570,6 +641,14 @@ def main(argv=None):
                 )
             )
             return 0
+        if args.command == "restore-activity":
+            from .activity_archive import restore_activity
+
+            result = restore_activity(
+                args.archive, {args.prefix: args.run_dir}, transfer_receipt=args.transfer_receipt
+            )[args.prefix]
+            print(json.dumps(result, indent=2))
+            return int(bool(result["missing"]))
         if args.command == "compare":
             from .comparison import export_comparison
 
@@ -582,6 +661,7 @@ def main(argv=None):
                     problem=args.problem,
                     wall_seconds=args.wall_seconds,
                     leaderboards=args.leaderboards,
+                    report_config=args.report_config,
                 )
             )
             return 0

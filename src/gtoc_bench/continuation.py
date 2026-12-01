@@ -73,6 +73,30 @@ def codex_checkpoint(run):
     manifest = read_json(run, "manifest.json")
     if manifest["config"]["agent"]["id"] != "codex":
         raise ValueError("Session continuation currently supports Codex only")
+    if manifest["config"]["provider"].get("auth_method") == "codex_subscription":
+        saved = read_json(run, "native-session.json")
+        if (
+            saved.get("session_file") != "native-client/session.jsonl"
+            or saved.get("credentials_included") is not False
+        ):
+            raise ValueError("Invalid native Codex session artifact")
+        with open_regular(run, saved["session_file"]) as stream:
+            if digest_stream(stream) != saved["session_sha256"]:
+                raise ValueError("Native Codex session checksum mismatch")
+            stream.seek(0)
+            head = json.loads(stream.readline())
+            if (
+                head.get("type") != "session_meta"
+                or head.get("payload", {}).get("id") != saved["session_id"]
+                or head["payload"].get("cli_version") != manifest["config"]["agent"]["version"]
+            ):
+                raise ValueError("Native Codex session metadata mismatch")
+            for line in stream:
+                json.loads(line)
+        return {
+            k: saved[k]
+            for k in ("session_id", "session_file", "session_sha256", "session_location")
+        }
     threads = set()
     with open_regular(run, "agent/transcript.jsonl") as stream:
         for line in stream:
@@ -139,11 +163,38 @@ def antigravity_checkpoint(run):
     return matches[0]
 
 
+def native_antigravity_checkpoint(run):
+    """Resolve the official CLI conversation from this run's own audited events."""
+    identifiers = set()
+    with open_regular(run, "agent/transcript.jsonl") as stream:
+        for line in stream:
+            event = json.loads(line).get("native_event") or {}
+            if event.get("event") == "step_update":
+                identifier = event.get("step_update", {}).get("conversation_id")
+                if identifier:
+                    identifiers.add(str(uuid.UUID(identifier)))
+    if len(identifiers) != 1:
+        raise ValueError("No unique official Antigravity conversation in the transcript")
+    session_id = identifiers.pop()
+    directory = Path.home() / ".gemini/antigravity-cli/conversations"
+    with open_regular(directory, f"{session_id}.db") as stream:
+        if stream.read(16) != b"SQLite format 3\x00":
+            raise ValueError("Invalid official Antigravity conversation database")
+    return {
+        "session_id": session_id,
+        "session_format": "antigravity-cli",
+        "session_location": "official_cli_profile",
+    }
+
+
 def session_checkpoint(run):
-    agent = read_json(run, "manifest.json")["config"]["agent"]["id"]
+    config = read_json(run, "manifest.json")["config"]
+    agent = config["agent"]["id"]
     if agent == "codex":
         return codex_checkpoint(run)
     if agent == "antigravity":
+        if config["provider"].get("auth_method") == "antigravity_subscription":
+            return native_antigravity_checkpoint(run)
         return antigravity_checkpoint(run)
     raise ValueError("Session continuation currently supports Codex and Antigravity only")
 
@@ -162,7 +213,17 @@ def checkpoint_report(run):
 
 
 def create_continuation(
-    parent, config, results, *, workspace_only=False, memory_gb=None, recovery_reason=None
+    parent,
+    config,
+    results,
+    *,
+    workspace_only=False,
+    memory_gb=None,
+    workspace_gb=None,
+    recovery_reason=None,
+    additional_seconds=None,
+    native_codex_auth=False,
+    native_antigravity_auth=False,
 ):
     from .runner import create_run
     from .validator import verify_materials
@@ -185,6 +246,17 @@ def create_continuation(
     old = copy.deepcopy(manifest["config"])
     old["hardware"].setdefault("concurrent_with", None)
     config = copy.deepcopy(config)
+    agy_migration = (
+        native_antigravity_auth
+        and old["agent"]["id"] == config["agent"]["id"] == "antigravity"
+        and old["provider"]["id"] == "parley"
+        and old["provider"]["auth_method"] == "api_key"
+        and config["provider"]["auth_method"] == "antigravity_subscription"
+    )
+    if native_antigravity_auth and not agy_migration:
+        raise ValueError("Antigravity CLI migration requires a Parley SDK parent")
+    if agy_migration:
+        workspace_only = True
     resource_changes = {}
     if memory_gb is not None:
         from .config import positive
@@ -197,23 +269,50 @@ def create_continuation(
                 "after": memory_gb,
                 "explicit_override": True,
             }
+    if workspace_gb is not None:
+        from .config import positive
+
+        positive(workspace_gb, "resume workspace_gb")
+        config["hardware"]["workspace_gb"] = workspace_gb
+        if workspace_gb != old["hardware"].get("workspace_gb"):
+            resource_changes["workspace_gb"] = {
+                "before": old["hardware"].get("workspace_gb"),
+                "after": workspace_gb,
+                "explicit_override": True,
+            }
     if manifest["problem"] != verify_materials(config["problem"]):
         raise ValueError("Continuation requires unchanged problem data and validator")
     if recovery_reason is not None and (
         not isinstance(recovery_reason, str) or not recovery_reason.strip()
     ):
         raise ValueError("An explicit, nonempty recovery reason is required")
+    if additional_seconds is not None:
+        from .config import positive
+
+        positive(additional_seconds, "resume additional_seconds")
+        if recovery_reason is None:
+            raise ValueError("Additional time requires an explicit recovery reason")
     reopen_completed = (
         recovery_reason is not None
         and previous["state"] == "completed"
-        and previous.get("stop_reason") == "agent_finished"
+        and (
+            previous.get("stop_reason") == "agent_finished"
+            or (additional_seconds is not None and previous.get("stop_reason") == "time_limit")
+        )
     )
     if previous["state"] not in {"interrupted", "cancelled", "failed"} and not reopen_completed:
         raise ValueError("Only a finalized interrupted/cancelled/failed attempt can be continued")
-    if previous["remaining_seconds"] <= 0 or previous.get("remaining_tokens") == 0:
+    if (previous["remaining_seconds"] <= 0 and additional_seconds is None) or previous.get(
+        "remaining_tokens"
+    ) == 0:
         raise ValueError("The original budget is exhausted")
     for name in ("problem", "agent", "model", "hardware", "network", "purpose"):
         current, prior = config[name], old[name]
+        if agy_migration and name == "agent":
+            current, prior = current["id"], prior["id"]
+        if agy_migration and name == "model":
+            current = {k: v for k, v in current.items() if k != "max_output_tokens"}
+            prior = {k: v for k, v in prior.items() if k != "max_output_tokens"}
         if name == "hardware":
             # The explicitly permitted concurrent run may have a different ID;
             # CPU, memory, GPU and workspace resources must still match.
@@ -222,14 +321,34 @@ def create_continuation(
             if memory_gb is not None:
                 current = {k: v for k, v in current.items() if k != "memory_gb"}
                 prior = {k: v for k, v in prior.items() if k != "memory_gb"}
+            if workspace_gb is not None:
+                current = {k: v for k, v in current.items() if k != "workspace_gb"}
+                prior = {k: v for k, v in prior.items() if k != "workspace_gb"}
         if current != prior:
             raise ValueError(f"Continuation must preserve the parent's {name}")
+    native_migration = (
+        native_codex_auth
+        and old["agent"]["id"] == "codex"
+        and old["provider"].get("auth_method") == "chatgpt"
+        and config["provider"].get("auth_method") == "codex_subscription"
+        and old["provider"].get("base_url") == "https://api.openai.com/v1"
+    )
+    if native_codex_auth and not native_migration:
+        raise ValueError(
+            "Native authentication migration requires Codex with delegated ChatGPT OAuth as parent"
+        )
     for name in ("id", "protocol", "auth_method", "base_url"):
+        if agy_migration or (native_migration and name in {"auth_method", "base_url"}):
+            continue
         if config["provider"].get(name) != old["provider"].get(name):
             raise ValueError(f"Continuation must preserve provider {name}")
     if workspace_only:
-        if old["agent"]["id"] not in {"claude_code", "swe_agent"}:
-            raise ValueError("Workspace-only recovery currently supports Claude Code and SWE-agent")
+        if (
+            not agy_migration
+            and old["agent"]["id"] not in {"claude_code", "swe_agent"}
+            and old["provider"].get("auth_method") != "antigravity_subscription"
+        ):
+            raise ValueError("Workspace-only recovery is unavailable for this agent")
         checkpoint = {"session_restored": False, "recovery_mode": "workspace_only"}
     else:
         checkpoint = session_checkpoint(parent)
@@ -238,7 +357,7 @@ def create_continuation(
     )
     config = copy.deepcopy(config)
     config["budget"] = {
-        "wall_seconds": previous["remaining_seconds"],
+        "wall_seconds": max(0, previous["remaining_seconds"]) + (additional_seconds or 0),
         "token_limit": previous.get("remaining_tokens"),
     }
     continuation = {
@@ -275,11 +394,56 @@ def create_continuation(
             "reopened_completed_attempt": reopen_completed,
             "original_artifacts_preserved": True,
         }
+    if agy_migration:
+        continuation["provider_changes"] = {
+            "authentication_route": {
+                "before": "parley_api_key", "after": "official_antigravity_cli",
+                "explicit_override": True,
+            },
+            "client_versions": {"before": old["agent"]["version"], "after": config["agent"]["version"]},
+            "max_output_tokens": {
+                "before": old["model"]["max_output_tokens"], "after": "official_client",
+            },
+            "clock_policy": {
+                "before": old["recovery"]["clock_policy"], "after": config["recovery"]["clock_policy"],
+            },
+            "native_session_imported": False,
+        }
+    elif native_migration:
+        continuation["provider_changes"] = {
+            "authentication_route": {
+                "before": "delegated_chatgpt_responses",
+                "after": "official_codex_native",
+                "explicit_override": True,
+            },
+            "execution_location": {
+                "before": "cli_inside_container",
+                "after": "host_cli_with_container_only_remote_executor",
+            },
+        }
+    extensions = inherited.get("budget_extensions", []).copy()
+    if additional_seconds is not None:
+        extensions.append(
+            {
+                "parent_run_id": previous["run_id"],
+                "additional_seconds": additional_seconds,
+                "reason": recovery_reason.strip(),
+                "parent_remaining_seconds": previous["remaining_seconds"],
+                "original_artifacts_preserved": True,
+            }
+        )
+    if extensions:
+        continuation["budget_extensions"] = extensions
+        continuation["excluded_from_standard_comparisons"] = "explicit_research_time_extension"
     if "gpus" in manifest.get("resolved_conditions", {}).get("hardware", {}):
         continuation["prior_gpu_devices"] = manifest["resolved_conditions"]["hardware"]["gpus"]
     inventory = read_json(parent, "workspace-manifest.json")
     if inventory.get("truncated"):
         raise ValueError("Cannot restore an incomplete workspace inventory")
+    if sum(info["bytes"] for info in inventory["files"].values()) > (
+        config["hardware"]["workspace_gb"] * 1024**3
+    ):
+        raise ValueError("Saved workspace exceeds the continuation limit; use --workspace-gb")
     path = create_run(config, results)
     copied, skipped = {}, []
     try:
@@ -333,6 +497,15 @@ def create_continuation(
                 raise ValueError("Parent transcript changed while copying")
             copied[relative] = {"sha256": digest.hexdigest(), "bytes": size}
             continuation["recovery_transcript"] = "/workspace/" + relative
+        if checkpoint.get("session_location") == "host":
+            with open_regular(parent, checkpoint["session_file"]) as source:
+                data = source.read()
+            if hashlib.sha256(data).hexdigest() != checkpoint["session_sha256"]:
+                raise ValueError("Native session changed during restoration")
+            from .storage import atomic_write
+
+            atomic_write(path / "recovered-native-session.jsonl", data)
+            continuation["session_artifact"] = "recovered-native-session.jsonl"
         write_json(
             path / "restored-workspace.json",
             {

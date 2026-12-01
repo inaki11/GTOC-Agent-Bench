@@ -1,0 +1,194 @@
+{
+  "rosters": {
+    "gtoc11": [
+      "https://pubs.cstam.org.cn/article/doi/10.6052/1000-0879-21-508",
+      "https://sophia.estec.esa.int/gtoc_portal/wp-content/uploads/2022/02/gtoc11_GHWZZ.pdf",
+      "https://www.sciencedirect.com/science/article/abs/pii/S0094576522003289",
+      "https://www.hy.tsinghua.edu.cn/hyen/info/1183/1261.htm"
+    ],
+    "gtoc12": [
+      "https://gtoc12.tsinghua.edu.cn/competition/teamInfo"
+    ],
+    "gtoc13": [
+      "https://gtoc.jpl.net/gtoc13/teams/",
+      "https://www.tsinghua.edu.cn/en/info/1245/14621.htm"
+    ],
+    "gtocx": [
+      "https://sophia.estec.esa.int/gtoc_portal/wp-content/uploads/2021/12/gtoc10_petropoulos-problemdescriptionandresults.pdf"
+    ]
+  },
+  "icons": {
+    "nasa": {
+      "label": "NASA",
+      "file": "nasa.png",
+      "source": "https://www.nasa.gov/wp-content/themes/nasa/assets/images/nasa-logo@2x.png",
+      "teams": {
+        "gtoc12": ["Jet Propulsion Laboratory"],
+        "gtoc13": ["NASA GRC and Friends"],
+        "gtocx": ["NASA GRC", "NASA LaRC", "NASA MSFC"]
+      }
+    },
+    "esa": {
+      "label": "European Space Agency (ESA)",
+      "file": "esa.png",
+      "source": "https://github.com/esa.png?size=96",
+      "teams": {
+        "gtoc11": ["ACT&Friends"],
+        "gtoc12": ["ESA's Advanced Concepts Team & Friends"],
+        "gtoc13": ["ACT&Friends"],
+        "gtocx": ["ESA-ACT"]
+      }
+    },
+    "tsinghua": {
+      "label": "Tsinghua University",
+      "file": "tsinghua.ico",
+      "source": "https://www.tsinghua.edu.cn/favicon.ico",
+      "teams": {
+        "gtoc11": ["TsinghuaLAD&509"],
+        "gtoc13": ["THU-LAD"],
+        "gtocx": ["Tsinghua LAD - XINGYI"]
+      }
+    },
+    "theantipodes": {
+      "label": "University of Auckland",
+      "file": "auckland.svg",
+      "source": "https://www.auckland.ac.nz/etc.clientlibs/uoa-digital/clientlibs/resources/svg/favicon.svg",
+      "affiliation_source": "https://www.auckland.ac.nz/en/engineering/our-research/engineering-research/research-areas-and-facilities/space-engineering-centre.html",
+      "portrait": {
+        "label": "Roberto Armellin",
+        "file": "roberto-armellin.png",
+        "source": "Portrait supplied by the user."
+      },
+      "teams": {
+        "gtoc11": ["theAntipodes"],
+        "gtoc12": ["TheAntipodes"],
+        "gtoc13": ["TheAntipodes"]
+      }
+    },
+    "bit": {
+      "label": "Beijing Institute of Technology",
+      "file": "bit.ico",
+      "source": "https://www.bit.edu.cn/favicon.ico",
+      "teams": {
+        "gtoc11": ["GHWZZ", "Team_BIT&ITNS"],
+        "gtoc12": ["BIT-CAS-DFH", "Set sail in space"],
+        "gtoc13": ["BIT&Friends"],
+        "gtocx": ["Team BIT"]
+      }
+    },
+    "alabama": {
+      "label": "The University of Alabama",
+      "file": "alabama.png",
+      "source": "https://brand.ua.edu/wp-content/themes/ua-theme/assets/images/apple-touch-icon.png",
+      "teams": {
+        "gtoc11": ["ASRL"],
+        "gtoc13": ["The Yellowhammers"]
+      }
+    },
+    "aerospace": {
+      "label": "The Aerospace Corporation",
+      "file": "aerospace.png",
+      "source": "https://github.com/the-aerospace-corporation.png?size=96",
+      "teams": {
+        "gtoc11": ["The Aerospace Corporation"],
+        "gtoc12": ["The Aerospace Corporation"],
+        "gtoc13": ["The Aerospace Corporation"],
+        "gtocx": ["The Aerospace Corporation"]
+      }
+    },
+    "cs": {
+      "label": "CS Group",
+      "file": "cs.png",
+      "source": "https://www.cs-soprasteria.com/wp-content/uploads/cropped-favicon-CS-192x192.png",
+      "teams": {
+        "gtoc12": ["OptimiCS"],
+        "gtoc13": ["OptimiCS"]
+      }
+    },
+    "dlr": {
+      "label": "German Aerospace Center (DLR)",
+      "file": "dlr.svg",
+      "source": "https://www.dlr.de/icon.svg",
+      "teams": {
+        "gtoc11": ["DLR"],
+        "gtoc13": ["DLR"]
+      }
+    },
+    "harbin": {
+      "label": "Harbin Institute of Technology",
+      "file": "harbin.ico",
+      "source": "https://en.hit.edu.cn/_upload/tpl/02/f8/760/template760/favicon.ico",
+      "teams": {
+        "gtoc11": ["HIT"],
+        "gtoc12": ["HIT", "Hit-anobody"],
+        "gtocx": ["HIT_BACC"]
+      }
+    },
+    "jena": {
+      "label": "Friedrich-Schiller-Universität Jena",
+      "file": "jena.ico",
+      "source": "https://www.uni-jena.de/favicon.ico",
+      "teams": {
+        "gtoc11": ["TeamJena"],
+        "gtoc12": ["Team Jena"],
+        "gtoc13": ["Jena Mission Control"],
+        "gtocx": ["Team Jena"]
+      }
+    },
+    "nuaa": {
+      "label": "Nanjing University of Aeronautics and Astronautics",
+      "file": "nuaa.png",
+      "style": "leading-seal",
+      "source": "https://www.nuaa.edu.cn/_upload/tpl/05/f7/1527/template1527/images/logo_b.png",
+      "teams": {
+        "gtoc11": ["ASTL-NUAA"],
+        "gtoc12": ["NUAA-ASTL"],
+        "gtoc13": ["NUAA & Friends"],
+        "gtocx": ["NUAA-ASTL"]
+      }
+    },
+    "nudt": {
+      "label": "National University of Defense Technology",
+      "file": "nudt.png",
+      "source": "https://english.nudt.edu.cn/images/logo2.png",
+      "teams": {
+        "gtoc12": ["NUDT-LIPSAM"],
+        "gtoc13": ["NUDT+XSCC"],
+        "gtocx": ["NUDT&XSCC", "NUDT-G301"]
+      }
+    },
+    "texas": {
+      "label": "The University of Texas at Austin",
+      "file": "texas.png",
+      "source": "https://www.utexas.edu/favicon-48x48.png",
+      "teams": {
+        "gtoc11": ["UT Austin"]
+      }
+    },
+    "polito": {
+      "label": "Politecnico di Torino",
+      "file": "polito.ico",
+      "source": "https://www.polito.it/themes/custom/polito_customizations/favicon.ico",
+      "teams": {
+        "gtoc13": ["PoliTo + former students"],
+        "gtocx": ["Sapienza-PoliTo"]
+      }
+    },
+    "sjtu": {
+      "label": "Shanghai Jiao Tong University",
+      "file": "sjtu.ico",
+      "source": "https://en.sjtu.edu.cn/favicon.ico",
+      "teams": {
+        "gtoc13": ["SJTU_LAD"]
+      }
+    },
+    "beihang": {
+      "label": "Beihang University",
+      "file": "beihang.png",
+      "source": "https://ev.buaa.edu.cn/image/logo364.png",
+      "teams": {
+        "gtoc11": ["BUAA_ADMLab", "BUAA", "ASFC-BUAA"]
+      }
+    }
+  }
+}

@@ -108,7 +108,7 @@ class RunStore:
     def clean(self, obj):
         return sanitize(obj, self.redact)
 
-    def append(self, relative, kind, **data):
+    def append(self, relative, kind, *, timeline_fields=None, **data):
         """One durable observation plus a small pointer in the canonical timeline."""
         with self.lock:
             record = self.clean(
@@ -128,7 +128,12 @@ class RunStore:
                 offset = stream.tell()
                 stream.write(raw)
                 os.fsync(stream.fileno())
-            self.event(kind, artifact=relative, offset=offset, bytes=len(raw))
+            fields = (
+                {"elapsed_seconds": record["elapsed_seconds"], **timeline_fields}
+                if timeline_fields
+                else {}
+            )
+            self.event(kind, artifact=relative, offset=offset, bytes=len(raw), **fields)
             return record
 
     def integrity(self):
@@ -152,6 +157,7 @@ class RunStore:
             "hardware.json",
             "preflight.json",
             "validator-preflight.json",
+            "evaluator-preflight.json",
             "storage-preflight.json",
             "storage-status.json",
             "supervision.json",
@@ -177,6 +183,7 @@ class RunStore:
             "checkpoint.json",
             "provider-recovery.json",
             "provider-transport.json",
+            "model-admission.json",
             "gateway-stop.json",
             "native-usage.json",
         ):

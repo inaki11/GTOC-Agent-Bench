@@ -16,6 +16,7 @@ results/
 archive/
 analysis/comparisons/*
 !analysis/comparisons/README.md
+analysis/storage/
 dist/
 build/
 *.egg-info/

@@ -7,3 +7,4 @@ problems/** -text -filter -whitespace
 references/** -text -filter -whitespace
 tests/fixtures/** -text -filter -whitespace
 environments/** -text -filter
+environments/judge-checks/**/*.txt -whitespace

@@ -184,6 +184,14 @@ class NativeUsage:
                 merged["cache_creation"] = previous_raw.get("cache_creation", {}) | raw.get(
                     "cache_creation", {}
                 )
+            thinking = [
+                details["thinking_tokens"]
+                for source in (previous_raw, raw)
+                if isinstance(details := source.get("output_tokens_details"), dict)
+                and type(details.get("thinking_tokens")) is int
+            ]
+            if thinking:
+                merged["output_tokens_details"] = {"thinking_tokens": max(thinking)}
             raw = merged
             complete = complete or key in self.reported
             complete = complete and "input_tokens" in raw and "output_tokens" in raw
@@ -216,6 +224,10 @@ class NativeUsage:
                 else "observed",
             }
         )
+        thinking = normalized["reasoning_tokens"]
+        usage["reasoning_tokens"] = (
+            None if thinking is None else max(0, thinking - (old.get("reasoning_tokens") or 0))
+        )
         self.budget.add_usage(usage, provisional=not complete and observation != "error")
         self.messages[key] = normalized
         if complete and not cumulative:
@@ -224,8 +236,10 @@ class NativeUsage:
             for field in self.unattributed:
                 self.unattributed[field] += delta[field]
         total = self.totals.setdefault(model, {"input_tokens": 0, "output_tokens": 0})
-        for field in total:
+        for field in delta:
             total[field] += delta[field]
+        if thinking is not None:
+            total["reasoning_tokens"] = total.get("reasoning_tokens", 0) + usage["reasoning_tokens"]
         request_id = hashlib.sha256(key.encode()).hexdigest()[:32]
         self.store.write(
             f"requests/{request_id}/usage.json",
@@ -391,6 +405,7 @@ class NativeUsage:
                     {
                         "input_tokens": counts.get("inputTokens", 0),
                         "output_tokens": counts.get("outputTokens", 0),
+                        "output_tokens_details": {"thinking_tokens": counts.get("thinkingTokens")},
                         "cache_read_input_tokens": counts.get("cacheReadInputTokens", 0),
                         "cache_creation_input_tokens": counts.get("cacheCreationInputTokens", 0),
                     },
@@ -444,6 +459,11 @@ class NativeClaude:
             "execution_mode": "official_cli_container_tools",
             "usage_source": "official_claude_cli",
         }
+
+    def executor_preflight(self):
+        from .container_tools import cli_preflight
+
+        cli_preflight(self.container, self.store)
 
     def start(self, prompt, run_path):
         directory = run_path / "native-client"

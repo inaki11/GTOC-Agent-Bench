@@ -17,6 +17,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -169,6 +170,12 @@ def prepare_profile(profiles, port=8317):
     return record
 
 
+def runtime_config(directory, config):
+    copy = Profiles(directory)
+    copy.write(config, "proxy.yaml")
+    return str(copy.directory / "proxy.yaml")
+
+
 def account_files(profiles):
     directory = profiles.directory / "accounts"
     if not directory.exists():
@@ -226,7 +233,8 @@ class AntigravityCredential(ApiKeyCredential):
         self.child_pid = None
         self.heartbeat_stop = threading.Event()
         self.heartbeat_thread = None
-        self.process, self.lease = None, self.profiles.lock(timeout=1)
+        self.process, self.config_directory = None, None
+        self.lease = self.profiles.lock(timeout=1)
         self.lease.__enter__()
         try:
             record = self.profiles.read()
@@ -267,7 +275,16 @@ class AntigravityCredential(ApiKeyCredential):
             import socket
 
             with socket.socket() as probe:
+                # A closed proxy can leave connections in TIME_WAIT on this port.
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 probe.bind(("127.0.0.1", record["port"]))
+                probe.listen(1)
+            # CLIProxyAPI can rewrite its config to save its server identity.
+            # Give it a private copy so restart validation sees our original policy.
+            self.config_directory = tempfile.TemporaryDirectory(
+                prefix="proxy-", dir=self.profiles.directory
+            )
+            config_path = runtime_config(self.config_directory.name, expected)
             self.process = subprocess.Popen(
                 [sys.executable, "-m", "gtoc_bench.antigravity"],
                 cwd=self.profiles.directory,
@@ -281,7 +298,7 @@ class AntigravityCredential(ApiKeyCredential):
                 "command": [
                     str(binary),
                     "-config",
-                    str(self.profiles.directory / "proxy.yaml"),
+                    config_path,
                     "-local-model",
                 ],
                 "cwd": str(self.profiles.directory),
@@ -395,9 +412,14 @@ class AntigravityCredential(ApiKeyCredential):
                     self.process.stdin.close()
                 if self.process.stdout:
                     self.process.stdout.close()
-            if self.lease is not None:
-                self.lease.__exit__(None, None, None)
-                self.lease = None
+            try:
+                if self.config_directory is not None:
+                    self.config_directory.cleanup()
+                    self.config_directory = None
+            finally:
+                if self.lease is not None:
+                    self.lease.__exit__(None, None, None)
+                    self.lease = None
 
     def heartbeat(self):
         while not self.heartbeat_stop.wait(1):
@@ -417,26 +439,24 @@ def auth_command(args):
                 raise ValueError(
                     "This profile already contains an account; log out before signing in again"
                 )
-            command = [
-                str(installed_binary()),
-                "-config",
-                str(profiles.directory / "proxy.yaml"),
-                "-antigravity-login",
-            ]
-            if args.no_browser:
-                command += ["-no-browser"]
-            if args.port != 1455:
-                command += ["-oauth-callback-port", str(args.port)]
-            result = subprocess.run(
-                command,
-                cwd=profiles.directory,
-                check=False,
-                env={
-                    "PATH": os.environ.get("PATH", os.defpath),
-                    "HOME": str(profiles.directory),
-                    "LANG": "C.UTF-8",
-                },
-            )
+            with tempfile.TemporaryDirectory(prefix="proxy-", dir=profiles.directory) as work:
+                config_path = runtime_config(work, proxy_config(profiles, profiles.read()))
+                command = [str(installed_binary()), "-config", config_path, "-antigravity-login"]
+                if args.no_browser:
+                    command += ["-no-browser"]
+                if args.port != 1455:
+                    command += ["-oauth-callback-port", str(args.port)]
+                result = subprocess.run(
+                    command,
+                    cwd=profiles.directory,
+                    check=False,
+                    env={
+                        "PATH": os.environ.get("PATH", os.defpath),
+                        "HOME": str(profiles.directory),
+                        "LANG": "C.UTF-8",
+                    },
+                    umask=0o077,
+                )
             if result.returncode:
                 raise AuthError("Antigravity login failed")
             account_files(profiles)

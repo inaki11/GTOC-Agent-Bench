@@ -77,3 +77,9 @@ En modo suscripción, el preflight verifica la versión y el hash del cliente
 oficial del host. El contenedor declara esa ubicación y no intenta ejecutar un
 segundo Claude sin uso: esa comprobación abortaba bajo emulación x86 en Spark.
 Los agentes que sí se ejecutan dentro del contenedor mantienen su verificación.
+
+El desglose de salida conserva `output_tokens_details.thinking_tokens` de cada
+respuesta y reconcilia `modelUsage.thinkingTokens` al cierre. El razonamiento
+está incluido en la salida. El comparador recupera estos campos de eventos
+anteriores o del resultado oficial cuando concuerdan el modelo, la entrada y la
+salida del segmento. La salida conocida sin desglose figura por separado.

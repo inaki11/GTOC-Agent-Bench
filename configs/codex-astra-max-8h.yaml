@@ -19,7 +19,7 @@ environment:
 hardware:
   cpus: 32
   gpus: none
-  workspace_gb: 8
+  workspace_gb: 12
 budget:
   wall_seconds: 28800
   token_limit: null

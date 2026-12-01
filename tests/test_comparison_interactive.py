@@ -1,83 +1,149 @@
-"""Local controls keep SVG references isolated and labels inert."""
+"""The report page: one hash-authorized script, inert data and stable series identity."""
 
-import xml.etree.ElementTree as ET
-from html.parser import HTMLParser
+import base64
+import hashlib
+import json
+import re
 
-import pytest
-
-from gtoc_bench.comparison_interactive import inline_svg, interactive_figure
-
-
-def test_inline_svg_prefixes_references_and_identifies_complete_series(tmp_path):
-    path = tmp_path / "chart.svg"
-    path.write_text(
-        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">'
-        '<metadata>Removed</metadata><defs><path id="glyph"/><clipPath id="clip"/></defs>'
-        '<g id="series-2-mean" clip-path="url(#clip)"><use xlink:href="#glyph"/></g>'
-        '<g id="series-2-legend-text"/></svg>'
-    )
-    roots = [ET.fromstring(inline_svg(path, prefix)) for prefix in ("one", "two")]
-    ids = [{e.get("id") for e in root.iter() if e.get("id")} for root in roots]
-    assert not ids[0] & ids[1]
-    for prefix, root in zip(("one", "two"), roots):
-        mean = root.find(f".//*[@id='{prefix}-series-2-mean']")
-        assert mean.get("data-plot-series") == "2"
-        assert mean.get("clip-path") == f"url(#{prefix}-clip)"
-        assert mean[0].get("{http://www.w3.org/1999/xlink}href") == f"#{prefix}-glyph"
-        legend = root.find(f".//*[@id='{prefix}-series-2-legend-text']")
-        assert legend.get("data-legend") == "true"
-        assert "Removed" not in ET.tostring(root, encoding="unicode")
+from gtoc_bench.comparison_interactive import CSP, SCRIPT, SCRIPT_HASH, data_block, document
+from gtoc_bench.comparison_view import TEAM_ICON_DIR, build_pairs, historical_team_icons
 
 
-@pytest.mark.parametrize(
-    "content",
-    [
-        "<script/>",
-        "<foreignObject/>",
-        '<g onclick="bad()"/>',
-        '<use href="https://example.com/x"/>',
-    ],
-)
-def test_inline_svg_rejects_executable_or_external_content(tmp_path, content):
-    path = tmp_path / "chart.svg"
-    path.write_text(f'<svg xmlns="http://www.w3.org/2000/svg">{content}</svg>')
-    with pytest.raises(ValueError):
-        inline_svg(path, "test")
+def presentation(**overrides):
+    return {
+        "primary_agents": ["claude_code", "codex"],
+        "excluded_models": {},
+        "series_order": ["claude_code/model-b", "codex/model-a"],
+        "agent_names": {"codex": "Codex", "claude_code": "Claude Code"},
+        "model_names": {"model-a": "Model A"},
+        "secondary_section": {},
+    } | overrides
 
 
-def test_series_without_data_are_disabled_and_model_names_are_escaped(tmp_path):
-    class Elements(HTMLParser):
-        def __init__(self):
-            super().__init__()
-            self.tags = []
+def group(agent, model, version="1", reasoning="max"):
+    return {"agent": agent, "model": model, "agent_version": version, "reasoning": reasoning}
 
-        def handle_starttag(self, tag, attrs):
-            self.tags.append((tag, dict(attrs)))
 
-    (tmp_path / "figure.svg").write_text('<svg xmlns="http://www.w3.org/2000/svg"/>')
-    model = '</button><script>alert("agent")</script>'
-    panel = {
-        "id": "test",
-        "figures": {"price": "figure.png"},
-        "harness_comparisons": [],
-        "groups": [
+def test_script_hash_matches_the_policy_and_the_fixed_script():
+    digest = base64.b64encode(hashlib.sha256(SCRIPT.encode()).digest()).decode()
+    assert digest == SCRIPT_HASH and f"'sha256-{digest}'" in CSP
+    assert "innerHTML" not in SCRIPT and "eval(" not in SCRIPT
+
+
+def test_data_block_cannot_close_its_element_or_inject_markup():
+    hostile = {"name": "</script><script>alert(1)</script>", "line": "a b", "amp": "&"}
+    block = data_block(hostile)
+    inner = block.removeprefix('<script type="application/json" id="report-data">')
+    inner = inner.removesuffix("</script>")
+    assert "<" not in inner and ">" not in inner and "&" not in inner
+    assert json.loads(inner) == hostile
+    page = document(hostile)
+    assert page.count("<script>") == 1
+    assert re.findall(r"<script[ >]", page).count("<script ") == 1
+
+
+def test_author_profiles_and_institution_logos_render_without_standings():
+    footer = document({}).split('<footer class="report-footer">', 1)[1].split("</footer>", 1)[0]
+    profiles = re.findall(r'<li><a href="https://www\.linkedin\.com/in/([^"]+)/">([^<]+)</a>', footer)
+    assert profiles == [
+        ("i%C3%B1aki-del-campo-7664b9206", "Iñaki del Campo"),
+        ("vrodriguezf90", "Víctor Rodríguez-Fernández"),
+        ("roberto-armellin-7012957", "Roberto Armellin"),
+        ("jackyarndley", "Jack Yarndley"),
+        ("richard-linares-68769427", "Richard Linares"),
+    ]
+    assert re.findall(r'id="credit-(\w+)-logo" alt="" src="data:image/svg\+xml;base64,', footer) == [
+        "upm", "auckland", "mit"
+    ]
+
+
+def test_historical_icons_are_edition_specific_and_embed_the_portrait_once():
+    def panel(problem, names):
+        return {"problem": problem, "history": {"teams": [{"name": name} for name in names]}}
+
+    panels = [
+        panel("gtoc11", ["TsinghuaLAD&509", "theAntipodes"]),
+        panel("gtoc12", ["Jet Propulsion Laboratory", "ESA's Advanced Concepts Team & Friends"]),
+        panel("gtoc13", ["TheAntipodes", "ACT&Friends", "THU-LAD", "SJTU_LAD", "Unknown team"]),
+        panel("other", ["ACT&Friends", "TheAntipodes"]),
+    ]
+    icons = historical_team_icons(panels)
+    keys = [[team.get("icon") for team in p["history"]["teams"]] for p in panels]
+    assert keys == [
+        ["tsinghua", "theantipodes"],
+        ["nasa", "esa"],
+        ["theantipodes", "esa", "tsinghua", "sjtu", None],
+        [None, None],
+    ]
+    assert set(icons) == {"tsinghua", "theantipodes", "nasa", "esa", "sjtu"}
+    emblem = icons["theantipodes"]
+    portrait = emblem["portrait"]
+    assert emblem["label"] == "University of Auckland" and emblem["style"] == "emblem"
+    assert portrait["label"] == "Roberto Armellin"
+    page = document({"panels": panels, "team_icons": icons})
+    for image, filename in [(emblem, "auckland.svg"), (portrait, "roberto-armellin.png")]:
+        original = (TEAM_ICON_DIR / filename).read_bytes()
+        assert base64.b64decode(image["src"].split(",", 1)[1]) == original
+        assert page.count(image["src"]) == 1
+
+
+def test_historical_icon_catalog_matches_exact_names_in_official_standings():
+    catalog = json.loads((TEAM_ICON_DIR / "catalog.json").read_text())
+    for problem in catalog["rosters"]:
+        standings = json.loads((TEAM_ICON_DIR.parent / problem / "official-final.json").read_text())
+        teams = [{"name": row["team"]} for row in standings["entries"]]
+        icons = historical_team_icons([{"problem": problem, "history": {"teams": teams}}])
+        assignments = [
+            (name, key)
+            for key, entry in catalog["icons"].items()
+            for name in entry["teams"].get(problem, [])
+        ]
+        assert sorted(assignments) == sorted((t["name"], t["icon"]) for t in teams if "icon" in t)
+        assert all(icon["src"].startswith("data:image/") for icon in icons.values())
+
+
+def test_series_slots_follow_configuration_not_rank_and_other_agents_share_model_colour():
+    report = {
+        "presentation": presentation(),
+        "panels": [
             {
-                "agent": "codex",
-                "model": model,
-                "reasoning": "max",
-                "curves": {"known_usd": {"available": False, "reason": "Falta tarifa"}},
+                "groups": [
+                    group("codex", "model-a"),
+                    group("swe_agent", "model-a"),
+                    group("claude_code", "model-b"),
+                    group("codex", "model-c"),
+                ]
             }
         ],
     }
-    markup = interactive_figure(panel, "price", tmp_path, "Price")
-    parser = Elements()
-    parser.feed(markup)
-    assert not any(tag == "script" for tag, _ in parser.tags)
-    series = [
-        attrs for tag, attrs in parser.tags if tag == "button" and "data-series-button" in attrs
-    ]
-    assert len(series) == 1
-    assert "disabled" in series[0] and series[0]["aria-pressed"] == "false"
-    assert series[0]["title"] == "Falta tarifa"
-    assert model in series[0]["data-label"]
-    assert 'class="chart-controls" hidden' in markup  # No inert buttons without JavaScript.
+    pairs = {p["key"]: p for p in build_pairs(report, report["presentation"])}
+    assert pairs["claude_code/model-b/max"]["slot"] == 0
+    assert pairs["codex/model-a/max"]["slot"] == 1
+    assert pairs["codex/model-c/max"]["slot"] == 2  # next free slot, never a reused one
+    other = pairs["swe_agent/model-a/max"]
+    assert other["tier"] == "secondary" and other["dashed"] and other["slot"] == 1
+    assert pairs["codex/model-a/max"]["label"] == "Codex · Model A"
+    assert other["label"] == "swe_agent · Model A"
+
+
+def test_two_versions_in_one_panel_stay_separate_series():
+    report = {
+        "presentation": presentation(),
+        "panels": [{"groups": [group("codex", "model-a", "1"), group("codex", "model-a", "2")]}],
+    }
+    keys = [p["key"] for p in build_pairs(report, report["presentation"])]
+    assert sorted(keys) == ["codex/model-a/max@1", "codex/model-a/max@2"]
+
+
+def test_catalog_family_orders_effort_variants_without_inventing_runs():
+    config = presentation(
+        primary_agents=["antigravity"],
+        series_order=["antigravity/gemini-4-neon", "antigravity/gemini-4-argon"],
+        hidden_by_default=["antigravity/gemini-4-argon"],
+        model_names={"gemini-4-argon": "Gemini 4 Argon"},
+    )
+    report = {"panels": [{"groups": [group("antigravity", "gemini-4-argon-high")]}]}
+    pair, = build_pairs(report, config)
+    assert pair["series"] == "antigravity/gemini-4-argon" and pair["slot"] == 1
+    assert pair["model"] == "gemini-4-argon-high" and pair["model_name"] == "Gemini 4 Argon"
+    assert pair["default_hidden"]

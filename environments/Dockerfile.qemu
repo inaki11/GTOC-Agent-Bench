@@ -2,6 +2,7 @@
 ARG BASE_IMAGE=gtoc-bench:phase1-cpu
 FROM ${BASE_IMAGE}
 ENV KMP_AFFINITY=disabled
+RUN rm -rf /opt/gtoc/src
 COPY src/ /opt/gtoc/src/
 COPY problems/gtoc12/instructions.md /opt/gtoc/problems/gtoc12/instructions.md
 COPY environments/judge-checks/ /opt/gtoc/environments/judge-checks/

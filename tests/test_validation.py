@@ -187,3 +187,25 @@ def test_denied_package_has_distinct_error_and_catalog(tmp_path):
     finally:
         runner.internet.client.close()
         runner.pool.shutdown()
+
+
+def test_validator_abort_preserves_stderr_and_disables_openmp_affinity(monkeypatch):
+    bridge = Bridge()
+
+    class Process:
+        pid = 99999999
+        returncode = -6
+
+        def communicate(self, *_args, **_kwargs):
+            return b"", b"OMP: Assertion failure at kmp_affinity.cpp(981)"
+
+    def start(*args, **kwargs):
+        assert kwargs["env"]["KMP_AFFINITY"] == "disabled"
+        assert kwargs["env"]["OMP_NUM_THREADS"] == "1"
+        return Process()
+
+    monkeypatch.setattr("gtoc_bench.bridge.subprocess.Popen", start)
+    monkeypatch.setattr("gtoc_bench.bridge.os.killpg", lambda *_args: None)
+    verdict = bridge.run_validator(b"{}", "gtoc13")
+    assert verdict["status"] == "validator_error" and verdict["returncode"] == -6
+    assert "kmp_affinity.cpp" in verdict["stderr"]

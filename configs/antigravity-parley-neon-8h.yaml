@@ -1,0 +1,26 @@
+schema_version: 1
+purpose: development
+problem: gtoc12
+agent:
+  id: antigravity
+  version: 0.1.24
+model:
+  id: gemini-4-neon
+  reasoning: xhigh
+provider:
+  id: parley
+  protocol: chat_completions
+  base_url: https://parley.api.mit.edu/v1
+  auth_method: api_key
+  env_file: ~/.config/gtoc-bench/providers/parley.env
+  api_key_variable: PARLEY_API_KEY
+hardware:
+  cpus: 20
+  gpus: none
+budget:
+  wall_seconds: 28800
+  token_limit: null
+recovery:
+  clock_policy: provider_wait
+  provider_retry_interval_seconds: 30
+  provider_wait_seconds: 3600

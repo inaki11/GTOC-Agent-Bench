@@ -3,7 +3,7 @@ purpose: development
 problem: gtoc12
 agent:
   id: antigravity
-  version: 0.1.23
+  version: 0.1.24
 model:
   # Copy an exact ID (Gemini, Claude, or another advertised model) from:
   # gtoc auth models antigravity
@@ -25,7 +25,7 @@ environment:
   image: auto
 hardware:
   gpus: auto
-  workspace_gb: 8
+  workspace_gb: 12
 budget:
   wall_seconds: 3600
   token_limit: null

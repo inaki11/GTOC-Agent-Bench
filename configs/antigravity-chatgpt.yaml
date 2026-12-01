@@ -3,7 +3,7 @@ purpose: development
 problem: gtoc12
 agent:
   id: antigravity
-  version: 0.1.23
+  version: 0.1.24
 model:
   id: gpt-6.1-sol
   reasoning: high

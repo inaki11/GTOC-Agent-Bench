@@ -22,8 +22,10 @@ def main():
         start_new_session=True,
         umask=0o077,
     )
-    process.stdin.write(spec["prompt"].encode())
-    process.stdin.close()
+    interactive = spec.get("interactive", False)
+    if not interactive:
+        process.stdin.write(spec["prompt"].encode())
+        process.stdin.close()
     stopped, lock = threading.Event(), threading.Lock()
     signal.signal(signal.SIGTERM, lambda *_: stopped.set())
     last_heartbeat = [time.monotonic()]
@@ -32,6 +34,15 @@ def main():
         for line in sys.stdin.buffer:
             if line.strip() == b"heartbeat":
                 last_heartbeat[0] = time.monotonic()
+            elif interactive:
+                try:
+                    frame = json.loads(line)
+                    if frame.get("type") != "stdin":
+                        raise ValueError("Invalid interactive control frame")
+                    process.stdin.write(base64.b64decode(frame["body"], validate=True))
+                    process.stdin.flush()
+                except (ValueError, KeyError, OSError):
+                    break
         stopped.set()
 
     def emit(frame):

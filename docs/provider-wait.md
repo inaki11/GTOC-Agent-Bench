@@ -34,6 +34,35 @@ en eventos fragmentados, errores planos y `response.failed`. Cada error guarda
 su clasificación y origen en `provider_stream_error` y en los metadatos de la
 petición. Un mensaje textual dentro del evento ya no oculta su código de error.
 
+### Gemini 4 Neon por Parley en GTOC 12
+
+El 30 de noviembre de 2026, dos pruebas de Antigravity 0.1.24 recibieron
+HTTP 200 y perdieron la respuesta antes de completar el turno.
+
+| Servidor y ejecución | Evidencia del último intento |
+| --- | --- |
+| C2, `20261130T122956-7cb084ee554c` | Ningún byte después de las cabeceras. Venció el límite local de lectura de 300 s (`model_read_timeout`). |
+| Dilithium, `20261130T133524-dd950c5cb676` | Llegaron 29.130 bytes antes de cerrar la conexión, sin completar el turno (`eof_before_terminal`). |
+
+El controlador emitió 503 en ambos casos y registró `provider_unavailable`.
+El registro identifica el fallo de transporte. La causa interna de Parley y el
+consumo de las peticiones interrumpidas quedaron sin confirmar.
+
+El [perfil de Neon por Parley](../configs/antigravity-parley-neon-8h.yaml)
+ahora usa `provider_wait`. La pasarela retiene los fragmentos y reintenta la
+misma petición en un mínimo de 30 s, respetando un `Retry-After` mayor. La
+ventana de recuperación es de 3.600 s y las pausas confirmadas quedan fuera del
+presupuesto activo. El intento incompleto conserva su propia contabilidad. El
+agente solo recibe la respuesta del intento que completa el turno.
+
+En C2 (Docker) y Dilithium (Podman) se probaron los dos cortes consecutivos con
+el SDK real y un proveedor sintético. El mismo cuerpo se envió tres veces,
+el controlador confirmó ambas pausas y el agente completó una validación de
+GTOC 12. Las ejecuciones reales se reanudaron desde sus checkpoints sellados
+con el tiempo pendiente. La primera continuación de C2 reveló además un
+[fallo en la consulta del reloj local](antigravity-runtime.md#consultas-lentas-al-reloj-local),
+corregido antes de volver a reanudarla desde su último checkpoint.
+
 ## Configuración
 
 ### Generación lenta, keepalives y límite por intento
@@ -64,10 +93,10 @@ monotónico, aunque sigan llegando bytes. Ambos deben ser finitos y positivos;
 el límite del experimento y la cancelación por tokens pueden cerrar la conexión
 antes. El catálogo y la autenticación mantienen sus timeouts separados.
 
-CLIProxyAPI está fijado a **8.0.54**, con los hashes de sus binarios. Se activan
+CLIProxyAPI está fijado a **8.1.2**, con los hashes de sus binarios. Se activan
 `requests.streaming.keepalive-seconds`, `send-keepalive-before-ft` y
 `requests.nonstream-keepalive-interval`, conforme a su
-[configuración oficial](https://github.com/router-for-me/CLIProxyAPI/blob/v8.0.54/internal/config/sdk_config.go).
+[configuración oficial](https://github.com/router-for-me/CLIProxyAPI/blob/v8.1.2/internal/config/sdk_config.go).
 Así se mantienen vivas tanto las respuestas SSE como las JSON pendientes.
 El intervalo debe ser menor que el timeout de lectura; cero lo desactiva de
 forma explícita. Se mantienen una sola cuenta, cero reintentos ocultos del proxy
@@ -77,6 +106,9 @@ El constructor migra únicamente configuraciones antiguas o nuevas que coincidan
 exactamente con las generadas por el benchmark, bajo la reserva exclusiva del
 perfil. Solo cambia estos ajustes; no regenera claves ni requiere otro login.
 Las modificaciones ajenas al perfil esperado siguen provocando rechazo.
+Cada arranque y cada inicio de sesión pasan una copia privada a CLIProxyAPI.
+La pasarela puede reescribir esa copia para guardar su identificador de
+servidor sin tocar la configuración que el controlador valida al reiniciar.
 
 Un keepalive demuestra actividad en el proxy, no progreso del modelo. No añade
 tokens ni renueva el límite total. `first_byte_seconds` mide el primer byte de
@@ -163,6 +195,10 @@ breves: nunca recortan el mínimo indicado por el proveedor. Con intervalo de
 Si ese mínimo supera lo que queda de la ventana de recuperación, el contenedor
 permanece congelado hasta agotarla y no se envía una petición prematura.
 
+Para el agente Antigravity, la admisión local utiliza una
+[cola FIFO independiente](antigravity-admission.md). Su espera no utiliza ese
+plazo de reintentos y un rechazo local no detiene toda la prueba.
+
 `provider-recovery.json`, incluido en `integrity.json`, conserva causa, estado,
 valor y origen del mínimo, fecha UTC más temprana permitida, planificación y
 resultado de recuperación. Al agotar la ventana queda `state: interrupted` y
@@ -217,9 +253,9 @@ contenedor no garantiza detener kernels CUDA ya enviados a una GPU; si hay GPU
 asignadas, se registra `provider_wait_unsupported` y se conserva la interrupción
 en lugar de excluir cómputo GPU del tiempo de evaluación. La suscripción nativa
 de Claude sigue usando los reintentos del cliente oficial y `continuous_wall`:
-su tráfico de inferencia no pasa por esta pasarela. Las pruebas de integración
-de recuperación cubren SWE-agent y Codex; otros clientes de pasarela comparten
-el mecanismo y requieren verificar sus timeouts al incorporarse a una campaña.
+su tráfico de inferencia no pasa por esta pasarela. La recuperación se ha
+probado con SWE-agent, Codex y Antigravity en el perfil de Neon por Parley.
+Al incorporar un cliente se deben verificar sus timeouts con la pausa activa.
 
 Los procesos no pueden comprobar el heartbeat mientras están congelados. Al
 volver se concede el intervalo normal del watchdog para leer el heartbeat

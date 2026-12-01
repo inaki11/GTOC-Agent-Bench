@@ -30,12 +30,15 @@ from .gateway import Gateway
 from .gpu import allocation, container_arguments, image_name, verify_access
 from .host_sharing import sharing_plan
 from .lifecycle import process_start_ticks
+from .model_admission import policy as admission_policy
 from .network import Internet, PackageDenied
 from .observation import MAX_ENTRIES, MAX_FILE, MAX_SNAPSHOT, workspace_inventory
 from .problems import specification, supervisor_timeout, transport_timeout
 from .storage import RunStore, atomic_write, utc_now, write_json
 from .submission_artifacts import save_submission
 from .validator import TRANSPORT_TIMEOUT, verify_materials
+
+NATIVE_TOOLS_PREPARATION_SECONDS = 120
 
 
 def docker_json(*args):
@@ -111,8 +114,15 @@ class Runner:
         self.validation_lock = threading.RLock()
         self.validation_timeouts = set()
         self.evaluation_slot = threading.Lock()
+        self.evaluator_control = None
         self.request_slots = threading.BoundedSemaphore(4)
         self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        admission = admission_policy(self.config)
+        self.model_pool = (
+            concurrent.futures.ThreadPoolExecutor(max_workers=admission["max_pending_requests"] + 1)
+            if admission
+            else None
+        )
         self.best = self.continuation.get("inherited_best_score")
         self.ready_data = None
         self.fatal = None
@@ -325,6 +335,40 @@ class Runner:
             self.verdicts.pop(submission_id, None)
             self.evaluation_slot.release()
 
+    def evaluate_control(self, data, submission_id):
+        """Exercise the real judge transport without admitting a competition result."""
+        from .evaluator_preflight import JUDGE_SECONDS
+
+        control = self.evaluator_control
+        if (
+            self.budget.started is not None
+            or control is None
+            or submission_id != control["id"]
+            or hashlib.sha256(data).hexdigest() != control["sha256"]
+        ):
+            raise ValueError("Only the one-shot evaluator control is permitted before startup")
+        if not self.evaluation_slot.acquire(blocking=False):
+            raise EvaluationBusy("Evaluator preflight is already active")
+        try:
+            if control.get("started"):
+                raise ValueError("Evaluator control has already been used")
+            control["started"] = True
+            future = queue.Queue(maxsize=1)
+            self.verdicts[submission_id] = future
+            self.send(
+                "validate", id=submission_id, body=base64.b64encode(data).decode(), preflight=True
+            )
+            try:
+                result = future.get(timeout=JUDGE_SECONDS + 15)
+            except queue.Empty as exc:
+                raise RuntimeError("Evaluator preflight transport timed out") from exc
+            response = result | {"preflight": True, "run_id": self.path.name}
+            control["result"] = response
+            return response
+        finally:
+            self.verdicts.pop(submission_id, None)
+            self.evaluation_slot.release()
+
     def record_verdict(self, submission_id, receipt, result, late=False):
         result = dict(result)
         if result.get("status") == "valid" and (
@@ -381,7 +425,7 @@ class Runner:
             else:
                 self.store.event("unexpected_validation_verdict", submission_id=submission_id)
 
-    def handle(self, frame):
+    def handle(self, frame, admission=None):
         request_id = frame["id"]
         sent_headers = False
 
@@ -408,6 +452,9 @@ class Runner:
                     remaining_tokens=status["remaining_tokens"],
                 )
                 self.reply_json(request_id, status)
+            elif path == "/evaluate" and method == "POST" and self.evaluator_control is not None:
+                result = self.evaluate_control(data, frame["headers"].get("x-gtoc-submission-id"))
+                self.reply_json(request_id, result)
             elif not self.budget.check():
                 self.reply_json(request_id, {"error": "Run is not active"}, 503)
             elif path == "/evaluate" and method == "POST":
@@ -432,6 +479,7 @@ class Runner:
                     data,
                     emit,
                     client_request_id=request_id,
+                    admission=admission,
                 )
             elif path == "/docs" and method == "GET":
                 url = parse_qs(route.query).get("url", [""])[0]
@@ -495,7 +543,48 @@ class Runner:
             if isinstance(exc, OSError) and exc.errno in {28, 5}:
                 self.budget.stop("infrastructure_failure")
         finally:
-            self.request_slots.release()
+            if admission is None:
+                self.request_slots.release()
+            elif not admission.finished:
+                # Invalid frames can fail before Gateway.proxy takes ownership.
+                try:
+                    self.store.event(
+                        "model_request_closed",
+                        client_request_id=request_id,
+                        admission_sequence=admission.sequence,
+                        cause="controller_request_rejected",
+                        admitted=False,
+                    )
+                finally:
+                    self.gateway.admission.finish(admission)
+
+    def dispatch(self, frame):
+        """Reserve FIFO order on the reader; model waits cannot occupy tool workers."""
+        if (
+            self.model_pool is not None
+            and self.gateway is not None
+            and frame.get("method") == "POST"
+            and frame.get("path", "").startswith("/v1/")
+        ):
+            ticket = self.gateway.receive(
+                frame["id"], urlsplit(frame["path"]).path.removeprefix("/v1")
+            )
+            if ticket.rejection:
+                # No unbounded executor backlog for rejected requests.
+                self.gateway.proxy(
+                    "",
+                    {},
+                    b"",
+                    lambda *args: self.reply(frame["id"], *args),
+                    client_request_id=frame["id"],
+                    admission=ticket,
+                )
+            else:
+                self.model_pool.submit(self.handle, frame, ticket)
+        elif self.request_slots.acquire(blocking=False):
+            self.pool.submit(self.handle, frame)
+        else:
+            self.reply_json(frame["id"], {"error": "Too many outstanding requests"}, 429)
 
     def read(self):
         try:
@@ -511,12 +600,7 @@ class Runner:
                         method=frame.get("method"),
                         path=str(frame.get("path", "")).split("?", 1)[0][:500],
                     )
-                    if self.request_slots.acquire(blocking=False):
-                        self.pool.submit(self.handle, frame)
-                    else:
-                        self.reply_json(
-                            frame["id"], {"error": "Too many outstanding requests"}, 429
-                        )
+                    self.dispatch(frame)
                 elif kind == "ready":
                     self.ready_data = frame
                     self.ready.set()
@@ -530,7 +614,10 @@ class Runner:
                     if frame["report"]["status"] != "passed":
                         self.budget.stop("infrastructure_failure")
                 elif kind == "tools_ready":
+                    self.store.event("container_tools_ready")
                     self.tools_ready.set()
+                elif kind == "tools_preparing":
+                    self.store.event("container_tools_preparing", phase=frame["phase"])
                 elif kind == "provider_wait_ack":
                     self.provider_wait.acknowledge(frame["id"])
                 elif kind == "workspace_usage":
@@ -612,6 +699,8 @@ class Runner:
                             )
                 elif kind == "client_disconnected":
                     self.store.event("client_disconnected", request_id=frame["id"])
+                    if self.gateway:
+                        self.gateway.cancel_request(frame["id"])
                 elif kind == "fatal":
                     self.fatal = frame["message"]
                     self.store.event(
@@ -622,6 +711,7 @@ class Runner:
                     )
                     self.budget.stop("infrastructure_failure")
                     self.ready.set()
+                    self.tools_ready.set()
                 elif kind == "verdict":
                     self.receive_verdict(frame["id"], frame["result"])
                 elif kind == "validation_phase":
@@ -630,6 +720,7 @@ class Runner:
                         submission_id=frame["id"],
                         phase=frame["phase"],
                         supervisor_seconds=frame.get("supervisor_seconds"),
+                        preflight=bool(frame.get("preflight")),
                     )
                 elif kind == "agent_exit":
                     self.store.event("agent_exit", returncode=frame["returncode"])
@@ -654,7 +745,9 @@ class Runner:
         finally:
             self.ready.set()
             if not self.shutdown.is_set():
+                self.fatal = self.fatal or "Container transport closed"
                 self.budget.stop("infrastructure_failure")
+                self.tools_ready.set()
 
     def heartbeat(self):
         while not self.shutdown.wait(1):
@@ -941,10 +1034,33 @@ class Runner:
                 "maximum_cpus": MAX_CPUS,
             },
         )
-        if self.config["provider"].get("auth_method") == "claude_subscription":
+        if self.config["provider"].get("auth_method") == "codex_subscription":
+            from .codex_native import NativeCodex
+
+            self.native = NativeCodex(self.config, self.store, self.budget, self.name, self.trace)
+            authentication = self.native.preflight()
+            self.model_compatibility = {
+                "status": "compatible",
+                "recognized": True,
+                "model": self.config["model"]["id"],
+                "reasoning": self.config["model"]["reasoning"],
+                "client_version": self.config["agent"]["version"],
+                "source": "official_codex_native_catalog",
+                "model_turns": 0,
+            }
+            self.store.write("model-compatibility.json", self.model_compatibility)
+            self.store.event("model_compatibility", **self.model_compatibility)
+        elif self.config["provider"].get("auth_method") == "claude_subscription":
             from .claude_native import NativeClaude
 
             self.native = NativeClaude(self.config, self.store, self.budget, self.name, self.trace)
+            authentication = self.native.preflight()
+        elif self.config["provider"].get("auth_method") == "antigravity_subscription":
+            from .antigravity_native import NativeAntigravity
+
+            self.native = NativeAntigravity(
+                self.config, self.store, self.budget, self.name, self.trace
+            )
             authentication = self.native.preflight()
         else:
             self.gateway = Gateway(
@@ -953,7 +1069,7 @@ class Runner:
             self.gateway.provider_wait = self.provider_wait
             self.gateway.preflight()
             authentication = self.gateway.credential.public_info()
-        if self.config["agent"]["id"] == "codex":
+        if self.config["agent"]["id"] == "codex" and self.native is None:
             from .codex_metadata import model_catalog
 
             self.codex_catalog, self.codex_catalog_source = model_catalog(self.config, self.path)
@@ -993,7 +1109,11 @@ class Runner:
                 if self.native
                 else "gateway_requests_and_responses",
                 "native_partial_stream_storage": "usage_events_and_complete_assistant_blocks; omit_duplicate_content_deltas",
-                "native_usage_accounting_schema": 2 if self.native else None,
+                "native_usage_accounting_schema": (
+                    1 if self.config["agent"]["id"] == "codex" else 2
+                )
+                if self.native
+                else None,
                 "snapshot_consistency": "observed_without_pausing_agent",
                 "workspace_size_metric": "logical_regular_file_bytes",
                 "workspace_size_publish": "complete_scans_only_and_remeasure_after_container_stop",
@@ -1019,6 +1139,11 @@ class Runner:
         ):
             raise ValueError("Image materials/source do not match this checkout; rebuild the image")
         self.store.write("preflight.json", self.ready_data)
+        # Mandatory for every agent/provider and every continuation, before the
+        # clock or any model generation starts. Uses the agent's real CLI UID.
+        from .evaluator_preflight import check as check_evaluator
+
+        check_evaluator(self)
         observed = self.ready_data["science"]
         if (
             self.ready_data.get("supervision", {}).get("heartbeat_channel")
@@ -1156,9 +1281,15 @@ class Runner:
         )
         self.store.write("manifest.json", manifest)
         if self.native:
+            self.store.event(
+                "container_tools_preparation_requested",
+                timeout_seconds=NATIVE_TOOLS_PREPARATION_SECONDS,
+            )
             self.send("start_tools")
-            if not self.tools_ready.wait(10):
-                raise RuntimeError("Container tool preparation timed out")
+            if not self.tools_ready.wait(NATIVE_TOOLS_PREPARATION_SECONDS) or self.fatal:
+                raise RuntimeError(self.fatal or "Container tool preparation timed out")
+            if preflight := getattr(self.native, "executor_preflight", None):
+                preflight()
         self.budget.start()
         self.store.started = self.budget.started
         self.store.event("run_started")
@@ -1200,7 +1331,13 @@ class Runner:
                 and (native_thread is None or not native_thread.is_alive())
             )
         # Accepted validations and usage accounting finish after inference is cancelled.
+        model_drained = True
+        if self.model_pool is not None:
+            model_drained, _ = log.step(
+                "model_requests_drain", lambda: self.model_pool.shutdown(wait=True)
+            )
         drained, _ = log.step("requests_drain", lambda: self.pool.shutdown(wait=True))
+        drained = drained and model_drained
         if self.process and self.process.poll() is None:
             log.step("container_shutdown", lambda: self.send("shutdown"))
         self.shutdown.set()

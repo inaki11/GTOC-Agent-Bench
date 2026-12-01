@@ -197,6 +197,13 @@ el presupuesto restante. La recuperación de un cierre antiguo clasificado como
 `agent_finished` exige una causa explícita del operador y crea una continuación
 de investigación sin modificar los artefactos originales.
 
+Las fases de recuperación del SDK tienen plazos propios sobre el reloj activo,
+respetando inferencias en curso y herramientas largas. Una recuperación sin
+pasos nuevos no se reenvía; el ID transitorio puede estar vacío por el reinicio
+normal de turno del SDK. Véase [recuperación del runtime](docs/antigravity-runtime.md).
+Una extensión explícita de tiempo queda registrada en `budget_extensions` y
+excluye la cadena de las comparaciones automáticas del presupuesto original.
+
 El acceso a la cuota y catálogo de Antigravity desde otros agentes se declara
 separadamente como `auth_method: antigravity`. Usa CLIProxyAPI 8.0.47, fijado por
 SHA-256 y ejecutado en el host, con una sola cuenta privada, administración

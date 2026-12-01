@@ -1,4 +1,4 @@
-# Almacenamiento durante las ejecuciones
+# Almacenamiento y conservación de resultados
 
 El HTML compacto evita expandir miles de instantáneas al analizar una ejecución.
 Eso no limita el espacio ocupado durante la búsqueda. Crecen por separado el
@@ -129,3 +129,128 @@ volúmenes limitados administrados por el servidor. Si no hay una herramienta de
 cuota compatible, el preflight lo declara y usa el espacio global, sin afirmar
 que conoce la cuota del usuario. Las reservas tampoco abarcan archivos que
 otros procesos del usuario creen fuera del benchmark.
+
+## Conservación local sin pérdida de evidencia
+
+Las copias de pruebas terminadas pueden comprimirse y compartir almacenamiento
+sin descartar evidencia. Se conservan instrucciones, conversaciones disponibles,
+peticiones y respuestas, comandos y resultados, versiones capturadas del código,
+workspace final, instalaciones, todos los candidatos con sus veredictos,
+recursos, incidencias, continuaciones y sellos. La optimización conserva lo que
+se capturó; no reconstruye observaciones omitidas durante la ejecución.
+
+El 17 de noviembre de 2026 se optimizaron los archivos locales de `results/` y
+`archive/` mediante dos mecanismos de APFS:
+
+- **Compresión transparente**: 46.516 archivos conservan sus bytes lógicos y sus
+  rutas. Se abren con las herramientas habituales, sin descompresión manual.
+- **Clones con copia al escribir**: 17.193 copias con contenido SHA-256 idéntico
+  comparten bloques físicos. Cada ruta mantiene sus propios atributos y las
+  escrituras posteriores afectan únicamente a esa copia. No son enlaces duros.
+
+Las copias físicas compartidas siguen representando los mismos archivos y
+ejecuciones. Esta deduplicación de almacenamiento no elimina runs del catálogo,
+no combina repeticiones y no cambia la unión de continuaciones del comparador.
+Los `.tar.gz` y `.tar.zst` existentes conservan sus bytes y hashes.
+
+### Sustitución y verificación
+
+Cada sustitución se prepara en un archivo temporal del mismo volumen. Antes de
+publicarla se verifica el SHA-256 completo y se contrastan permisos, propietario,
+grupo, ACL, atributos de usuario y fechas de creación y modificación. También
+se comprueba que el original no haya cambiado desde su lectura. Un intercambio
+atómico publica la copia; el diario se sincroniza antes de retirar el inode
+anterior. Si la comprobación falla, el original se conserva.
+
+El inode y la fecha POSIX de cambio de metadatos (`ctime`) cambian al sustituir
+el archivo. Las fechas de creación y modificación se conservan; las marcas
+temporales registradas dentro de los artefactos y los sellos mantienen sus bytes.
+No se reescriben los JSON para adaptarlos a la compresión.
+
+Se seleccionaron archivos regulares de al menos 64 KiB, con más de quince
+minutos sin cambios de contenido o metadatos. Representaban más del 97 % del
+contenido lógico observado en el inventario. Se excluyeron las rutas protegidas
+de credenciales, los enlaces simbólicos, los archivos con enlaces duros, flags
+protegidos o un propietario distinto y las carpetas de runs no terminales.
+Los archivos pequeños permanecen presentes. Otros 150 archivos se conservaron
+sin sustitución porque no se podían reproducir exactamente sus atributos de
+macOS. No se ejecutó código ni se deserializaron objetos de los agentes.
+
+Al terminar se volvieron a leer los **63.709 archivos optimizados** desde sus
+rutas originales y todos sus hashes coincidieron. Se comprobó la presencia y
+tamaño de las **67.197 rutas seleccionadas**, así como la igualdad de las
+entradas canónicas del comparador. Una generación independiente del informe de
+ocho horas reprodujo las **35 evaluaciones** del informe vigente: puntuaciones,
+consumo, candidatos, curvas y estados idénticos. Esta comprobación no modificó
+el informe vigente ni realizó llamadas a modelos.
+
+### Espacio observado y registros de la operación
+
+La primera medición situaba el conjunto en unos 155 GiB. Tras la operación:
+
+| Medida | GiB |
+| --- | ---: |
+| `results/`, espacio asignado según `du` | 99,57 |
+| `archive/`, espacio asignado según `du` | 20,48 |
+| Total de ambos directorios según `du` | 120,05 |
+| Aumento observado del espacio libre del volumen | 32,73 |
+
+El tamaño lógico de los contenidos no disminuyó. `du` puede contar varias veces
+los bloques que comparten los clones; la variación de espacio libre del volumen
+también puede incluir actividad concurrente ajena a la operación. Estas medidas
+no son intercambiables ni permiten atribuir exactamente toda la variación del
+volumen al benchmark.
+
+Los registros privados de esta operación se conservan en
+[`results/archive/storage-optimization-20261117/`](../results/archive/storage-optimization-20261117/README.md),
+fuera de Git. Una copia nueva del repositorio no incluye esos artefactos:
+
+- [`verification.json`](../results/archive/storage-optimization-20261117/verification.json):
+  verificación final de bytes, rutas, entradas canónicas y espacio.
+- [`comparison-verification.json`](../results/archive/storage-optimization-20261117/comparison-verification.json):
+  campos comparados y equivalencia de las 35 evaluaciones.
+- [`check-results.json`](../results/archive/storage-optimization-20261117/check-results.json):
+  pruebas sintéticas de independencia al escribir y rechazo de corrupción,
+  cambios concurrentes y recorrido de enlaces.
+- `before.json`, `inventory.jsonl.gz`, los diarios `changes.jsonl` y las carpetas
+  `retry/` y `attributes/`: inventario, sustituciones y casos preservados.
+
+### Consulta, exportación y alcance
+
+Los informes y herramientas leen las mismas rutas. La compresión transparente y
+los bloques compartidos son propiedades del volumen APFS de este Mac; no son un
+nuevo formato del benchmark ni una copia de seguridad adicional independiente.
+Una exportación mediante lectura normal conserva los bytes y puede ocupar más
+espacio en otro filesystem. En macOS, para producir una copia independiente sin
+compresión APFS, usando un destino que no exista:
+
+```sh
+ditto --nohfsCompression --nopreserveHFSCompression --noclone ORIGEN DESTINO_NUEVO
+```
+
+Los archivos `.tar.gz` y `.tar.zst` siguen siendo portables. Esta fue una operación
+manual sobre copias locales: no cambió el runner ni la política de generación de
+evidencia, no actuó sobre servidores y no añadió una tarea automática. Los
+scripts conservados son registros de una operación completada; una nueva
+optimización debe crear su propio inventario y diario, preservando los anteriores.
+
+## Compactación después de una recogida
+
+En el Mac del benchmark, ejecutar desde `bench` al terminar cada recogida. La
+carpeta de resultados debe contener `verification/` con los recibos de los
+paquetes verificados en origen y en local.
+
+```sh
+.venv/bin/python scripts/compact_results.py run \
+  --ledger results/RECOGIDA/compaction.json results/RECOGIDA
+```
+
+El comando usa el almacén local de bloques de `archive/compact-local-20261201`.
+Verifica cada miembro al reconstruir el TAR, regenera el informe con los datos
+locales y compara sus CSV antes de retirar las copias redundantes. El recibo
+`compaction.json` indica el identificador de cada paquete para restaurarlo con
+`recover.py tar`. El informe actualizado queda en `analysis/comparisons/current`.
+
+También se pueden ejecutar las fases `prepare` y `finalize` por separado con el
+mismo recibo. `prepare` incorpora y verifica los paquetes. `finalize` comprueba
+el informe, retira las copias redundantes y publica el resultado.

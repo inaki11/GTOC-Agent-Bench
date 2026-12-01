@@ -254,11 +254,20 @@ def test_chat_completions_locks_conditions_and_counts_cache_once(tmp_path):
             locked_request(body | extra, gateway.config)
 
 
-def test_chat_stream_usage_survives_fragmentation():
+@pytest.mark.parametrize(
+    ("details", "expected_cache"),
+    [
+        ({}, None),
+        ({"prompt_tokens_details": None}, None),
+        ({"prompt_tokens_details": {"cached_tokens": 0}}, 0),
+        ({"prompt_tokens_details": {"cached_tokens": 24}}, 24),
+    ],
+)
+def test_chat_stream_usage_survives_fragmentation(details, expected_cache):
     tracker = UsageTracker("chat_completions")
     events = [
         {"id": "c1", "model": "test", "choices": [{"index": 0, "delta": {"content": "hi"}}]},
-        {"id": "c1", "choices": [], "usage": {"prompt_tokens": 30, "completion_tokens": 4}},
+        {"id": "c1", "choices": [], "usage": {"prompt_tokens": 30, "completion_tokens": 4} | details},
     ]
     stream = (
         b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in events) + b"data: [DONE]\n\n"
@@ -267,6 +276,7 @@ def test_chat_stream_usage_survives_fragmentation():
         tracker.feed(stream[i : i + 11])
     assert tracker.usage()["input_tokens"] == 30
     assert tracker.usage()["output_tokens"] == 4
+    assert tracker.usage()["cached_input_tokens"] == expected_cache
     assert tracker.usage()["quality"] == "reported"
 
 

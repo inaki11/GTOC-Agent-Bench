@@ -67,6 +67,69 @@ def completed(model):
     )
 
 
+@pytest.mark.parametrize("cut", ["read_timeout", "partial_reply"])
+def test_parley_neon_recovers_in_the_same_chat_request(tmp_path, cut):
+    class InterruptedChat(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if cut == "read_timeout":
+                raise httpx.ReadTimeout("synthetic inactivity after HTTP 200")
+            yield (
+                b'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,'
+                b'"id":"aborted-tool","type":"function","function":{"name":"bash",'
+                b'"arguments":"{}"}}]},"finish_reason":null}]}\n\n'
+            )
+
+    calls, emitted = [], []
+
+    def provider(request):
+        calls.append(request.content)
+        headers = {"Content-Type": "text/event-stream"}
+        if len(calls) == 1:
+            return httpx.Response(200, headers=headers, stream=InterruptedChat())
+        return httpx.Response(
+            200, headers=headers,
+            content=(
+                b'data: {"model":"gemini-4-neon","choices":[{"index":0,'
+                b'"delta":{"content":"recovered"},"finish_reason":"stop"}]}\n\n'
+                b'data: {"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2}}\n\n'
+                b'data: [DONE]\n\n'
+            ),
+        )
+
+    config = load_config(ROOT / "configs/antigravity-parley-neon-8h.yaml")
+    assert config["recovery"]["clock_policy"] == "provider_wait"
+    config["recovery"].update(provider_retry_interval_seconds=0.01, provider_wait_seconds=2)
+    budget = Budget(30)
+    budget.start()
+    gateway = Gateway(
+        config, "synthetic-provider-key", RunStore(tmp_path), budget,
+        transport=httpx.MockTransport(provider),
+    )
+    gateway.provider_wait = PauseFixture(budget)
+    try:
+        gateway.proxy(
+            "/chat/completions", {},
+            json.dumps({
+                "model": config["model"]["id"],
+                "messages": [{"role": "user", "content": "test"}],
+                "stream": True,
+            }).encode(),
+            lambda *args: emitted.append(args),
+        )
+        assert len(calls) == 2 and calls[0] == calls[1]
+        assert gateway.provider_wait.pauses == gateway.provider_wait.resumes == 1
+        assert budget.reason is None and budget.unknown_requests == 1 and budget.tokens == 12
+        assert all(frame[0] == 200 for frame in emitted)
+        payload = b"".join(frame[2] for frame in emitted)
+        assert b"recovered" in payload and b"aborted-tool" not in payload
+        assert any(
+            e["type"] == "provider_wait_recovered"
+            for e in read_events(tmp_path / "events.jsonl")
+        )
+    finally:
+        gateway.close()
+
+
 def make_gateway(tmp_path, handler, *, adapted=False, interval=0.04, window=0.2):
     cfg = load_config(ROOT / "configs" / ("swe-agent-chatgpt.yaml" if adapted else "codex.yaml"))
     cfg["recovery"].update(

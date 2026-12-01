@@ -3,7 +3,7 @@ purpose: development
 problem: gtoc12
 agent:
   id: claude_code
-  version: 2.1.308
+  version: 2.1.332
 model:
   id: claude-sonnet-5-5
   reasoning: max
@@ -19,7 +19,7 @@ environment:
 hardware:
   cpus: 32
   gpus: all
-  workspace_gb: 8
+  workspace_gb: 12
 budget:
   wall_seconds: 28800
   token_limit: null

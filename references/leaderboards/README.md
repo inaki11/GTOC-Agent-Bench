@@ -20,6 +20,8 @@ y hashes SHA-256 están en [sources.json](sources.json). Se conservan las
 respuestas/tablas de origen para reconstruir los resultados sin depender de la
 disponibilidad futura de las webs.
 
+El [catálogo de iconos](team-icons/catalog.json) vincula el nombre oficial de cada equipo en su edición con una institución participante y conserva la procedencia de la imagen. TheAntipodes muestra el escudo de la Universidad de Auckland. Al pulsarlo aparece el retrato de Roberto Armellin facilitado para el informe. El HTML incorpora las imágenes y puede abrirse sin conexión.
+
 ## GTOCX
 
 El [archivo oficial de JPL conservado por ESA](https://electra.estec.esa.int/jpl.gtocx/gtocx/leaderboard/index.html)

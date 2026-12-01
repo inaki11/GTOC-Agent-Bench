@@ -14,6 +14,8 @@ import yaml
 from . import ROOT
 
 MAX_CPUS = 32
+ANTIGRAVITY_SUBSCRIPTION = "antigravity_subscription"
+NATIVE_AUTH = {"claude_subscription", "codex_subscription", ANTIGRAVITY_SUBSCRIPTION}
 INFERENCE_TIMEOUTS = {"connect_seconds": 10, "read_seconds": 300, "attempt_seconds": 1800}
 
 
@@ -56,7 +58,7 @@ def load_config(path):
     cfg = yaml.safe_load(path.read_text())
     fields(
         cfg,
-        "schema_version purpose problem agent model provider environment hardware network budget recovery storage",
+        "schema_version purpose problem agent model provider environment hardware network budget recovery storage admission",
         "experiment",
     )
     if cfg.get("schema_version") != 1:
@@ -74,10 +76,29 @@ def load_config(path):
     agent = cfg["agent"]
     if agent.get("id") not in pins():
         raise ValueError("agent.id must be one of: " + ", ".join(pins()))
-    version = pins()[agent["id"]]["version"]
+    native_antigravity = (
+        isinstance(cfg.get("provider"), dict)
+        and cfg["provider"].get("auth_method") == ANTIGRAVITY_SUBSCRIPTION
+    )
+    pin = pins()[agent["id"]]
+    version = pin.get("native_cli_version", pin["version"]) if native_antigravity else pin["version"]
     if agent.get("version", version) != version:
         raise ValueError(f"This image pins {agent['id']} to {version}")
     agent["version"] = version
+    if agent["id"] == "antigravity" and not native_antigravity:
+        from .model_admission import DEFAULTS
+
+        fields(cfg.get("admission", {}), " ".join(DEFAULTS), "admission")
+        cfg["admission"] = DEFAULTS | cfg.get("admission", {})
+        count = positive(
+            cfg["admission"]["max_pending_requests"], "admission.max_pending_requests", integer=True
+        )
+        if count > 64:
+            raise ValueError("admission.max_pending_requests cannot exceed 64")
+        if cfg["admission"]["wait_seconds"] is not None:
+            positive(cfg["admission"]["wait_seconds"], "admission.wait_seconds")
+    elif "admission" in cfg:
+        raise ValueError("admission policy is supported only by the Antigravity agent")
     fields(cfg.get("model"), "id reasoning max_output_tokens catalog_file", "model")
     if "catalog_file" in cfg["model"]:
         if (
@@ -110,14 +131,14 @@ def load_config(path):
         raise ValueError(
             "provider.id: antigravity requires the explicit experimental antigravity auth method"
         )
-    if auth_method not in {"api_key", "chatgpt", "claude_subscription", "antigravity"}:
+    if auth_method not in {"api_key", "chatgpt", "antigravity"} | NATIVE_AUTH:
         raise ValueError(
-            "provider.auth_method must be api_key, chatgpt, claude_subscription or antigravity"
+            "Invalid provider authentication method"
         )
-    if auth_method == "claude_subscription":
+    if auth_method in NATIVE_AUTH:
         if "timeouts" in provider or "keepalive_seconds" in provider:
             raise ValueError(
-                "Native Claude subscription transport is controlled by its official client"
+                "Native subscription transport is controlled by its official client"
             )
     else:
         fields(provider.get("timeouts", {}), " ".join(INFERENCE_TIMEOUTS), "provider.timeouts")
@@ -138,7 +159,7 @@ def load_config(path):
         "openhands": {"responses", "chat_completions", "anthropic"},
         "swe_agent": {"chat_completions", "anthropic"},
         "mini_swe_agent": {"chat_completions", "anthropic"},
-        "antigravity": {"chat_completions"},
+        "antigravity": {"agy_events"} if native_antigravity else {"chat_completions"},
     }[agent["id"]]
     if provider.get("protocol") not in protocols:
         raise ValueError(
@@ -158,7 +179,25 @@ def load_config(path):
         provider["auth_dir"] = str(auth_path(path.parent / directory))
         if provider.get("id") != "anthropic":
             raise ValueError("Claude subscription mode requires provider.id: anthropic")
-    if auth_method != "claude_subscription" and not provider.get("base_url"):
+    if auth_method == "codex_subscription":
+        if agent["id"] != "codex" or provider.get("id") != "openai":
+            raise ValueError("Native Codex subscriptions require official Codex and provider.id: openai")
+        if any(k in provider for k in ("env_file", "api_key_variable", "base_url")):
+            raise ValueError("Native Codex authentication cannot use API keys or custom gateways")
+        from .auth import auth_path, checked_profile
+        from .codex_host import DEFAULT_DIR
+
+        provider["profile"] = checked_profile(provider.get("profile", "default"))
+        directory = Path(provider.get("auth_dir", DEFAULT_DIR)).expanduser()
+        provider["auth_dir"] = str(auth_path(path.parent / directory))
+    if native_antigravity:
+        if agent["id"] != "antigravity" or provider["id"] != "google":
+            raise ValueError("The Antigravity subscription requires the official Antigravity CLI")
+        if any(k in provider for k in ("env_file", "api_key_variable", "base_url", "profile", "auth_dir")):
+            raise ValueError("The Antigravity CLI uses its official local login")
+        if (cfg["model"]["id"], effort) != ("gemini-4-neon", "xhigh"):
+            raise ValueError("The Antigravity subscription profile currently validates only Neon XHigh")
+    if auth_method not in NATIVE_AUTH and not provider.get("base_url"):
         raise ValueError("provider.base_url is required")
     url = urlsplit(provider.get("base_url", "https://api.anthropic.com"))
     if (
@@ -211,6 +250,10 @@ def load_config(path):
         cfg["model"]["max_output_tokens"] = positive(
             cfg["model"].get("max_output_tokens", 16384), "max_output_tokens", True
         )
+    elif auth_method in {"codex_subscription", ANTIGRAVITY_SUBSCRIPTION}:
+        if cfg["model"].get("max_output_tokens") is not None:
+            raise ValueError("The official client controls its own output length")
+        cfg["model"]["max_output_tokens"] = None
     elif auth_method == "claude_subscription":
         cfg["model"]["max_output_tokens"] = positive(
             cfg["model"].get("max_output_tokens", 16384), "max_output_tokens", True
@@ -242,7 +285,7 @@ def load_config(path):
             "memory_gb": None,
             "gpus": "auto",
             "pids_limit": 2048,
-            "workspace_gb": 8,
+            "workspace_gb": 12,
             "concurrent_with": None,
         },
         "network": {"policy": "docs_and_packages"},
@@ -250,7 +293,7 @@ def load_config(path):
         "storage": {"audit_reserve_gb": 2, "minimum_free_gb": 2},
         "recovery": {
             "clock_policy": "continuous_wall"
-            if provider.get("auth_method") == "claude_subscription"
+            if provider.get("auth_method") in {"claude_subscription", ANTIGRAVITY_SUBSCRIPTION}
             else "provider_wait",
             "max_transient_retries": 2,
             "max_retry_wait_seconds": 120,
@@ -311,11 +354,11 @@ def load_config(path):
     if not isinstance(cfg["environment"]["image"], str) or not cfg["environment"]["image"]:
         raise ValueError("An image is required")
     if (
-        provider.get("auth_method") == "claude_subscription"
+        provider.get("auth_method") in {"claude_subscription", ANTIGRAVITY_SUBSCRIPTION}
         and cfg["recovery"]["clock_policy"] == "provider_wait"
     ):
         raise ValueError(
-            "Native Claude subscription retries are controlled by the official client; use continuous_wall"
+            "This official client controls model retries; use continuous_wall"
         )
     return cfg
 

@@ -30,13 +30,14 @@
     },
     "claude_code": {
       "package": "@anthropic-ai/claude-code",
-      "version": "2.1.308",
-      "integrity": "sha512-b2HnszgyN73wRTFP+IYPDJNn9ADXnG6jr26ibL+w03HSKqfb6GqE8Jnfr4mz37Zv4AT/NP+B5/3c1F89WTdWSA==",
-      "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.308.tgz"
+      "version": "2.1.332",
+      "integrity": "sha512-tvSh6bLvEbd97APD31AnojOrRC3AmcRj5R8sF8QIQitu3x2ucOb1kKmTkGDw41kjva+CGJfpkt+wYouk6yv56Q==",
+      "tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code/-/claude-code-2.1.332.tgz"
     },
     "antigravity": {
       "package": "google-antigravity",
-      "version": "0.1.23",
+      "version": "0.1.24",
+      "native_cli_version": "1.5.21",
       "source": "https://github.com/Google-Antigravity/antigravity-sdk-python",
       "interface": "official SDK LocalOpenAIAgentConfig; full native harness, gateway inference",
       "dependency_lock": "environments/antigravity.lock"

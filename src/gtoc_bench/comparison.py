@@ -8,14 +8,16 @@ import os
 import re
 import shlex
 import statistics
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 from . import ROOT
+from .comparison_activity import SegmentActivity, summarize_activity, validation_counts
 from .comparison_recovery import load_recoveries, recovered_summary
-from .pricing import PriceLedger, load_prices
+from .pricing import CATEGORIES, PriceLedger, cache_read_tokens, load_prices
 from .problems import SPECS
 from .storage import read_events, write_json
+from .usage_recovery import ClaudeReasoning, recover_compactions
 
 PRUNED = {
     "archive",
@@ -34,6 +36,9 @@ PRUNED = {
 }
 TERMINAL = {"completed", "failed", "interrupted", "cancelled"}
 FINISHED = {"time_limit", "token_limit", "agent_finished", "agent_error", "output_limit"}
+# Observed usage fields per request. Cached input is a subset of input and reasoning a
+# subset of output; the breakdown never adds them to the token total again.
+BREAKDOWN = ("input", "cached_input", "output", "reasoning")
 
 
 def read_json(path):
@@ -50,16 +55,48 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def load_disqualifications(results):
+    """Operator decisions live outside immutable run artifacts and apply to every copy."""
+    path = Path(results).resolve() / "disqualified-runs.json"
+    if not path.exists():
+        return {}
+    data = read_json(path)
+    if (
+        not isinstance(data, dict)
+        or data.get("schema_version") != 1
+        or not isinstance(data.get("runs"), dict)
+    ):
+        raise ValueError(f"Invalid disqualification registry: {path}")
+    for rid, record in data["runs"].items():
+        if (
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}", rid)
+            or not isinstance(record, dict)
+            or not isinstance(record.get("reason"), str)
+            or not record["reason"].strip()
+            or any(
+                not isinstance(record.get(key), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", record[key])
+                for key in ("manifest_sha256", "summary_sha256")
+            )
+        ):
+            raise ValueError(f"Invalid disqualification for {rid}: {path}")
+    return data["runs"]
+
+
 def discover(results):
     """Prune run internals before traversal; deduplicate copies by canonical hashes."""
     headers, excluded, duplicates = {}, [], []
     recoveries = load_recoveries(results)
+    disqualified = load_disqualifications(results)
     for directory, dirs, files in os.walk(Path(results).resolve(), followlinks=False):
         path = Path(directory)
         dirs[:] = sorted(
             d
             for d in dirs
-            if d not in PRUNED and not d.startswith(".") and not (path / d).is_symlink()
+            if (d not in PRUNED or (d == "archive" and (path / d / "runs").is_dir()))
+            and (path.name != "archive" or d == "runs")
+            and not d.startswith(".")
+            and not (path / d).is_symlink()
         )
         if "manifest.json" not in files or not {
             "summary.json",
@@ -84,6 +121,43 @@ def discover(results):
             continue
         if summary.get("run_id") != rid:
             raise ValueError(f"Run identifiers disagree: {path}")
+        if (
+            rid not in disqualified
+            and summary.get("stop_reason") == "infrastructure_failure"
+            and "summary.json" in files
+            and "events.jsonl" in files
+        ):
+            failed, feedback = False, False
+            for event in read_events(path / "events.jsonl"):
+                failed |= event["type"] == "validator_failure"
+                feedback |= event["type"] in {
+                    "submission_evaluated",
+                    "validation_late_verdict",
+                } and event.get("verdict", {}).get("status") in {"valid", "invalid", "unverified"}
+            if failed and not feedback:
+                disqualified[rid] = {
+                    "reason": "The validator failed before returning a verdict on any submission.",
+                    "manifest_sha256": digest(path / "manifest.json"),
+                    "summary_sha256": digest(path / "summary.json"),
+                    "evidence": "events.jsonl:validator_failure",
+                }
+        if rid in disqualified:
+            record = disqualified[rid]
+            if any(
+                digest(path / name) != record[name.removesuffix(".json") + "_sha256"]
+                for name in ("manifest.json", "summary.json")
+            ):
+                raise ValueError(f"Disqualified run metadata changed: {rid}")
+            excluded.append(
+                {
+                    "path": str(path),
+                    "run_id": rid,
+                    "reason": "disqualified_infrastructure",
+                    "detail": record["reason"],
+                    "evidence": record.get("evidence"),
+                }
+            )
+            continue
         if (summary.get("state") not in TERMINAL and not recovery) or summary.get(
             "elapsed_seconds", 0
         ) <= 0:
@@ -124,6 +198,21 @@ def discover(results):
             duplicates.append({"run_id": rid, "path": str(path), "same_canonical_hashes": True})
         else:
             headers[rid] = header
+    # A continuation from a discarded state cannot make that state eligible.
+    # Restarts from an earlier valid checkpoint have a different, valid parent.
+    blocked = set(disqualified)
+    while descendants := [rid for rid, h in headers.items() if h["parent"] in blocked]:
+        for rid in descendants:
+            header = headers.pop(rid)
+            blocked.add(rid)
+            excluded.append(
+                {
+                    "path": str(header["path"]),
+                    "run_id": rid,
+                    "reason": "depends_on_disqualified_run",
+                    "parent_run_id": header["parent"],
+                }
+            )
     return headers, excluded, duplicates
 
 
@@ -140,25 +229,47 @@ def segment_data(header, prices):
     config, summary, path = header["manifest"]["config"], header["summary"], header["path"]
     ledger, candidates, usage_rows = PriceLedger(prices), {}, []
     cost, tokens, missing, partial, priced = 0.0, 0, 0, 0, 0
+    breakdown = dict.fromkeys(BREAKDOWN, 0)
     missing_models = set()
     native_pending, timeline_issues = set(), set()
     native_totals_reconciled = False
+    claude_reasoning = ClaudeReasoning()
+    claude_input = claude_output = 0
+    ordinary_codex = []
+    activity = SegmentActivity(path, header["copies"])
     for event in read_events(path / "events.jsonl"):
         kind = event["type"]
+        activity.event(event)
         if kind == "native_usage_counter_regression":
             timeline_issues.add("native_usage_counter_regression")
-        if kind in {"submission_evaluated", "validation_late_verdict"}:
+        if kind in {"submission_evaluated", "validation_late_verdict"} and not event.get(
+            "preflight"
+        ):
             verdict = event.get("verdict")
             if isinstance(verdict, dict):
                 candidates[event["submission_id"]] = verdict
         elif kind == "model_request_finished":
             usage = event.get("usage") or {}
             metadata = request_metadata(path, event["request_id"])
+            if usage.get("source") not in {
+                "official_claude_cli",
+                "official_codex_cli",
+                "official_antigravity_cli",
+                "CLIProxyAPI_reported",
+            }:
+                directory = path / "requests" / event["request_id"]
+                timing_metadata = metadata
+                if not metadata and (extra := activity.artifact(directory / "metadata.json")):
+                    timing_metadata = read_json(extra)
+                activity.provider(directory, timing_metadata)
             native = usage.get("source") == "official_claude_cli"
             native_v2 = native and usage.get("accounting_schema") == 2
             if (
                 native
-                and metadata.get("cumulative_reconciliation")
+                and (
+                    metadata.get("cumulative_reconciliation")
+                    or usage.get("scope") == "session_reconciliation"
+                )
                 and usage.get("quality") == "reported"
             ):
                 native_totals_reconciled = True
@@ -190,6 +301,54 @@ def segment_data(header, prices):
             if any(type(v) is not int or v < 0 for v in (incoming, outgoing)):
                 raise ValueError(f"Invalid recorded usage: {header['run_id']}")
             tokens += incoming + outgoing
+            cached = cache_read_tokens(usage)
+            reasoning = usage.get("reasoning_tokens") or 0
+            if any(type(v) is not int or v < 0 for v in (cached or 0, reasoning)):
+                raise ValueError(f"Invalid recorded usage: {header['run_id']}")
+            # Subsets of this observation's delta. Native Claude updates repeat the
+            # response's cache reads with a zero input delta; they add nothing.
+            breakdown["input"] += incoming
+            breakdown["cached_input"] += min(cached or 0, incoming)
+            if cached is None and incoming:
+                breakdown["input_with_unknown_cache"] = (
+                    breakdown.get("input_with_unknown_cache", 0) + incoming
+                )
+            breakdown["output"] += outgoing
+            if native:
+                claude_input += incoming
+                claude_output += outgoing
+                claude_reasoning.observe(
+                    event["request_id"],
+                    usage,
+                    metadata.get("cumulative_reconciliation")
+                    or usage.get("scope") == "session_reconciliation",
+                )
+            else:
+                breakdown["reasoning"] += min(reasoning, outgoing)
+                if outgoing and usage.get("reasoning_tokens") is None:
+                    breakdown["unclassified_output"] = (
+                        breakdown.get("unclassified_output", 0) + outgoing
+                    )
+            if (
+                usage.get("source") == "official_codex_cli"
+                and metadata.get("observation") == "cumulative_token_counter_delta"
+            ):
+                ordinary_codex.append(
+                    (
+                        {
+                            k: usage[k]
+                            for k in (
+                                "input_tokens",
+                                "output_tokens",
+                                "cached_input_tokens",
+                                "reasoning_tokens",
+                            )
+                        },
+                        event["utc"],
+                        event["elapsed_seconds"],
+                        metadata.get("turn_id"),
+                    )
+                )
             priced += amount is not None and incoming + outgoing > 0
             usage_rows.append(
                 {"seconds": event["elapsed_seconds"], "known_tokens": tokens, "known_usd": cost}
@@ -200,8 +359,47 @@ def segment_data(header, prices):
         raise ValueError("Usage timestamps disagree with the canonical event order")
     notes = set(ledger.notes)
     if tokens != summary.get("known_tokens", tokens):
-        notes.add("El total de uso del resumen difiere del detalle disponible; coste parcial")
+        notes.add("The usage total differs from the detailed records. Cost is partial.")
         missing += 1
+    additions = (
+        recover_compactions(activity.artifact(path / "native-client/session.jsonl"), ordinary_codex)
+        if ordinary_codex
+        else []
+    )
+    added_tokens, added_usd = 0, 0.0
+    correction_points = []
+    for t, rid, extra in additions:
+        added_tokens += extra["input_tokens"] + extra["output_tokens"]
+        charge = ledger.charge(
+            config["model"]["id"],
+            rid,
+            dict(extra, quality="reported", source="official_codex_cli"),
+            {},
+        )
+        missing += charge is None
+        priced += charge is not None
+        added_usd += charge or 0.0
+        for key, field in (
+            ("input", "input_tokens"),
+            ("output", "output_tokens"),
+            ("cached_input", "cached_input_tokens"),
+            ("reasoning", "reasoning_tokens"),
+        ):
+            breakdown[key] += extra[field]
+        correction_points.append((t, added_tokens, added_usd))
+    if additions:
+        notes.add("Context compaction usage was recovered from the native Codex response history.")
+    if claude_output:
+        thinking, unavailable = claude_reasoning.resolve(
+            claude_input,
+            claude_output,
+            config["model"]["id"],
+            activity.artifact(path / "agent/stdout.log"),
+        )
+        breakdown["reasoning"] += thinking
+        if unavailable:
+            breakdown["unclassified_output"] = breakdown.get("unclassified_output", 0) + unavailable
+    correction_times = [x[0] for x in correction_points]
     ends = [q["seconds"] for q in usage_rows]
     points = []
     for sid, verdict in candidates.items():
@@ -209,6 +407,8 @@ def segment_data(header, prices):
         if received is None:
             raise ValueError(f"Candidate has no receipt time: {sid}")
         index = bisect.bisect_right(ends, received) - 1
+        ci = bisect.bisect_right(correction_times, received)
+        _, extra_tokens, extra_usd = correction_points[ci - 1] if ci else (0, 0, 0)
         value = verdict.get("score")
         if value is not None and (type(value) not in {int, float} or not math.isfinite(value)):
             raise ValueError(f"Nonfinite candidate score: {sid}")
@@ -218,8 +418,8 @@ def segment_data(header, prices):
                 "status": verdict["status"],
                 "score": value,
                 "seconds": received,
-                "known_tokens": verdict.get("known_tokens", 0),
-                "known_usd": usage_rows[index]["known_usd"] if index >= 0 else 0.0,
+                "known_tokens": verdict.get("known_tokens", 0) + extra_tokens,
+                "known_usd": (usage_rows[index]["known_usd"] if index >= 0 else 0.0) + extra_usd,
                 "usage_pending": verdict.get("usage_pending", False),
                 "pending_usage_responses": verdict.get("pending_usage_responses"),
                 "unknown_usage_requests": verdict.get("unknown_usage_requests", 0),
@@ -227,7 +427,12 @@ def segment_data(header, prices):
         )
     return {
         "points": sorted(points, key=lambda p: p["seconds"]),
-        "known_usd": cost,
+        "recovered_compactions": len(additions),
+        "recovered_tokens": added_tokens,
+        "known_usd": cost + added_usd,
+        "priced_tokens": ledger.priced_tokens,
+        "category_usd": ledger.category_usd,
+        "price_estimated": ledger.estimated,
         "unpriced_observations": missing,
         "partial_usage_observations": partial,
         "pending_native_usage_responses": len(native_pending),
@@ -239,6 +444,15 @@ def segment_data(header, prices):
         "price_notes": sorted(notes),
         "usage_event_count": len(usage_rows),
         "missing_price_models": sorted(missing_models),
+        "token_breakdown": breakdown,
+        "activity": activity.finish(
+            path,
+            mcp_clock_aligned=(
+                config.get("recovery", {}).get("clock_policy", "continuous_wall")
+                == "continuous_wall"
+                or summary.get("paused_seconds") == 0
+            ),
+        ),
     }
 
 
@@ -268,6 +482,30 @@ def logical_evaluations(headers, prices, minimum_seconds=3600, problem=None, wal
             current = next(iter(children.get(current, [])), None)
         config = root["manifest"]["config"]
         budget = config["budget"]
+        # A later research extension must not erase the original-budget result.
+        # Keep its frozen prefix and exclude the extended segment and descendants.
+        extension_at = next(
+            (
+                i
+                for i, header in enumerate(chain)
+                if header["continuation"].get("budget_extensions")
+            ),
+            None,
+        )
+        excluded_extension = []
+        if extension_at is not None:
+            excluded_extension = [header["run_id"] for header in chain[extension_at:]]
+            excluded.append(
+                {
+                    "root_run_id": rid,
+                    "reason": "explicit_research_time_extension",
+                    "excluded_segment_run_ids": excluded_extension,
+                    "original_budget_prefix_included": bool(extension_at),
+                }
+            )
+            chain = chain[:extension_at]
+            if not chain:
+                continue
         if (
             budget["wall_seconds"] < minimum_seconds
             or (problem and config["problem"] != problem)
@@ -281,7 +519,13 @@ def logical_evaluations(headers, prices, minimum_seconds=3600, problem=None, wal
             )
             continue
         seconds, tokens, usd, unknown, missing, partial, priced = 0.0, 0, 0.0, 0, 0, 0, 0
+        breakdown = dict.fromkeys(BREAKDOWN, 0)
+        priced_tokens = dict.fromkeys(CATEGORIES, 0)
+        category_usd = dict.fromkeys(CATEGORIES, 0.0)
+        estimated = False
         points, segments, notes, missing_models = [], [], set(), set()
+        activities = []
+        recorded_tokens = 0
         timeline_issues, native_pending, native_unreconciled = set(), 0, 0
         for header in chain:
             cfg, summary, continuation = (
@@ -296,7 +540,7 @@ def logical_evaluations(headers, prices, minimum_seconds=3600, problem=None, wal
             if continuation:
                 if (
                     not math.isclose(continuation["prior_elapsed_seconds"], seconds, abs_tol=0.1)
-                    or continuation["prior_known_tokens"] != tokens
+                    or continuation["prior_known_tokens"] != recorded_tokens
                 ):
                     raise ValueError(f"Continuation offsets disagree: {header['run_id']}")
                 parent = headers[header["parent"]]
@@ -307,6 +551,7 @@ def logical_evaluations(headers, prices, minimum_seconds=3600, problem=None, wal
                 ):
                     raise ValueError(f"Continuation parent seal does not match: {header['run_id']}")
             data = segment_data(header, prices)
+            activities.append((data["activity"], summary["elapsed_seconds"]))
             for point in data["points"]:
                 points.append(
                     point
@@ -322,9 +567,14 @@ def logical_evaluations(headers, prices, minimum_seconds=3600, problem=None, wal
                 {
                     "run_id": header["run_id"],
                     "path": str(header["path"]),
+                    "activity_sources": sorted(data["activity"].sources),
+                    "activity_artifact_copies": sorted(data["activity"].artifact_copies),
+                    "activity_unclosed": dict(Counter(k for k, _ in data["activity"].starts)),
                     "duplicate_copies": header["copies"],
                     "start_seconds": seconds,
                     "start_tokens": tokens,
+                    "recovered_compactions": data["recovered_compactions"],
+                    "recovered_tokens": data["recovered_tokens"],
                     "start_usd": usd,
                     "elapsed_seconds": summary["elapsed_seconds"],
                     "state": summary["state"],
@@ -340,6 +590,7 @@ def logical_evaluations(headers, prices, minimum_seconds=3600, problem=None, wal
                     .get("hardware", {}),
                     "configured_hardware": cfg.get("hardware", {}),
                     "resource_changes": continuation.get("resource_changes", {}),
+                    "provider_changes": continuation.get("provider_changes", {}),
                     "clock_policy": cfg.get("recovery", {}).get("clock_policy", "continuous_wall"),
                     "configuration_id": header["manifest"].get("configuration_id"),
                     "provider": {
@@ -348,7 +599,8 @@ def logical_evaluations(headers, prices, minimum_seconds=3600, problem=None, wal
                 }
             )
             seconds += summary["elapsed_seconds"]
-            tokens += summary.get("known_tokens", 0)
+            recorded_tokens += summary.get("known_tokens", 0)
+            tokens += summary.get("known_tokens", 0) + data["recovered_tokens"]
             usd += data["known_usd"]
             unknown += summary.get("unknown_usage_requests", 0)
             missing += data["unpriced_observations"]
@@ -359,6 +611,12 @@ def logical_evaluations(headers, prices, minimum_seconds=3600, problem=None, wal
             priced += data["priced_observations"]
             notes.update(data["price_notes"])
             missing_models.update(data["missing_price_models"])
+            for field, count in data["token_breakdown"].items():
+                breakdown[field] = breakdown.get(field, 0) + count
+            for field in CATEGORIES:
+                priced_tokens[field] += data["priced_tokens"][field]
+                category_usd[field] += data["category_usd"][field]
+            estimated |= data["price_estimated"]
             if header["post_run_recovery"]:
                 notes.add(header["post_run_recovery"]["note"])
         points.sort(key=lambda p: p["seconds"])
@@ -379,26 +637,35 @@ def logical_evaluations(headers, prices, minimum_seconds=3600, problem=None, wal
             raise ValueError(f"Candidate best score disagrees with summary: {rid}")
         finished = chain[-1]["summary"].get("stop_reason") in FINISHED
         if len(chain) > 1:
-            notes.add("Continuaciones unidas; la pausa sin ejecución no consume el eje temporal")
-        if any(s["resource_changes"] for s in segments):
+            notes.add("Resumed segments are joined. Pauses are excluded from active time.")
+        if excluded_extension:
             notes.add(
-                "Continuación de investigación con cambio explícito de RAM; recursos heterogéneos"
+                "Segments with an explicit time extension are excluded. "
+                "The score comes from the original time budget."
+            )
+        if any(s["resource_changes"] for s in segments):
+            notes.add("Available computing resources changed when the run resumed.")
+        if any(s["provider_changes"] for s in segments):
+            notes.add(
+                "Authentication or transport changed when the run resumed."
             )
         clock_policies = sorted({s["clock_policy"] for s in segments})
         if len(clock_policies) > 1:
-            notes.add("La política de pausas cambió entre segmentos; perfil temporal mixto")
+            notes.add("The pause policy changed between segments.")
         if any(s["recovery_mode"] == "workspace_only" for s in segments):
             notes.add(
-                "Una continuación restauró archivos e historial observable, sin sesión nativa"
+                "A resumed segment restored files and recorded history without the native session."
             )
         price_available = priced > 0 or (tokens == 0 and missing == 0 and unknown == 0)
-        price_partial = bool(unknown or missing or partial or native_unreconciled)
+        price_partial = bool(unknown or missing or partial or native_unreconciled or estimated)
         if missing_models:
-            price_reason = "Falta tarifa en la plantilla para: " + ", ".join(sorted(missing_models))
+            price_reason = "Missing API rate for " + ", ".join(sorted(missing_models))
         elif not price_available:
-            price_reason = "No hay detalle de consumo suficiente para calcular el coste"
-        elif price_partial:
-            price_reason = "Coste conocido parcial: hay consumo desconocido, parcial o sin tarifa"
+            price_reason = "Insufficient usage data to calculate cost"
+        elif unknown or missing or partial or native_unreconciled:
+            price_reason = "Partial cost due to missing usage data or prices"
+        elif estimated:
+            price_reason = "Estimated cost because cache details are missing"
         else:
             price_reason = None
         axis_status = {
@@ -407,12 +674,12 @@ def logical_evaluations(headers, prices, minimum_seconds=3600, problem=None, wal
                 "partial": not finished,
                 "reason": None
                 if finished
-                else f"Ejecución interrumpida; curva hasta {seconds / 3600:.3f} h activas",
+                else f"Run interrupted after {seconds / 3600:.3f} active hours",
             },
             "known_tokens": {
                 "available": tokens > 0 or unknown == 0,
                 "partial": bool(unknown or partial or native_unreconciled),
-                "reason": "Consumo parcialmente desconocido; se muestran los tokens conocidos"
+                "reason": "Only recorded tokens are shown"
                 if unknown or partial or native_unreconciled
                 else None,
             },
@@ -424,13 +691,15 @@ def logical_evaluations(headers, prices, minimum_seconds=3600, problem=None, wal
         }
         if not axis_status["known_tokens"]["available"]:
             axis_status["known_tokens"]["reason"] = (
-                "El proveedor no comunicó ningún consumo de tokens"
+                "The provider did not report token usage"
             )
         if timeline_issues:
-            reason = "El uso de Claude solo se conoce parcialmente por respuesta; un total al cierre no permite localizarlo en la curva"
+            reason = "Claude reported some usage only at shutdown, so its timing is unknown"
             for axis in ("known_tokens", "known_usd"):
                 axis_status[axis] = {"available": False, "partial": True, "reason": reason}
             notes.add(reason)
+        verdicts = Counter(p["status"] for p in points)
+        activity = summarize_activity(activities, budget["wall_seconds"], improvements)
         evaluations.append(
             {
                 "evaluation_id": rid,
@@ -450,7 +719,10 @@ def logical_evaluations(headers, prices, minimum_seconds=3600, problem=None, wal
                 if finished
                 else min(seconds, budget["wall_seconds"]),
                 "known_tokens": tokens,
+                "token_breakdown": breakdown,
                 "known_usd": usd if price_available else None,
+                "priced_tokens": priced_tokens if price_available else None,
+                "category_usd": category_usd if price_available else None,
                 "unknown_usage_requests": unknown,
                 "unpriced_observations": missing,
                 "partial_usage_observations": partial,
@@ -467,10 +739,11 @@ def logical_evaluations(headers, prices, minimum_seconds=3600, problem=None, wal
                 "best_score": best,
                 "has_valid_solution": any(p["status"] == "valid" for p in points),
                 "candidate_count": len(points),
-                "verdict_counts": {
-                    s: sum(p["status"] == s for p in points)
-                    for s in sorted({p["status"] for p in points})
-                },
+                "verdict_counts": dict(verdicts),
+                "validations": validation_counts(
+                    sum(activity["admissions_per_decile"]), verdicts, len(improvements)
+                ),
+                "activity": activity,
                 "improvements": improvements,
                 "points": points,
             }
@@ -520,7 +793,7 @@ def aggregate_curve(evaluations, axis):
         item = {"evaluation_id": evaluation["evaluation_id"], "reason": status.get("reason")}
         if data is None:
             excluded.append(
-                item | {"reason": item["reason"] or "No hay datos suficientes para este eje"}
+                item | {"reason": item["reason"] or "Insufficient data for this axis"}
             )
         else:
             curves.append(data)
@@ -753,8 +1026,67 @@ def group_evaluations(evaluations, leaderboards, model_order=()):
     return panels
 
 
+def report_model_key(model, entries):
+    """Prefer the configured ID, then its family for models with an effort suffix."""
+    family, _, effort = model.rpartition("-")
+    if (
+        model not in entries
+        and effort in {"low", "medium", "high", "xhigh", "max"}
+        and family in entries
+    ):
+        return family
+    return model
+
+
+def load_report_config(path=None):
+    """Presentation-only settings: which harnesses are primary and which models to omit."""
+    import yaml
+
+    path = Path(path or ROOT / "analysis/report.yaml")
+    data = yaml.safe_load(path.read_text()) if path.is_file() else {}
+    if not isinstance(data, dict) or data.get("schema_version", 1) != 1:
+        raise ValueError("The report configuration requires schema_version: 1")
+    config = {
+        "path": str(path.resolve()) if path.is_file() else None,
+        "sha256": digest(path) if path.is_file() else None,
+        "primary_agents": data.get("primary_agents") or [],
+        "excluded_models": data.get("excluded_models") or {},
+        "series_order": data.get("series_order") or [],
+        "hidden_by_default": data.get("hidden_by_default") or [],
+        "awaiting_continuation": data.get("awaiting_continuation") or {},
+        "agent_names": data.get("agent_names") or {},
+        "model_names": data.get("model_names") or {},
+        "secondary_section": data.get("secondary_section") or {},
+    }
+    for key in ("primary_agents", "series_order", "hidden_by_default"):
+        if not isinstance(config[key], list) or any(not isinstance(v, str) for v in config[key]):
+            raise ValueError(f"Report configuration {key} must be a list of identifiers")
+    for series in config["series_order"] + config["hidden_by_default"]:
+        if series.count("/") != 1 or not all(series.split("/")):
+            raise ValueError(f"Expected agent/model in report configuration: {series}")
+    for key in (
+        "excluded_models",
+        "agent_names",
+        "model_names",
+        "secondary_section",
+        "awaiting_continuation",
+    ):
+        if not isinstance(config[key], dict) or any(
+            not isinstance(v, str) for v in config[key].values()
+        ):
+            raise ValueError(f"Report configuration {key} must map identifiers to text")
+    return config
+
+
 def build_comparison(
-    results, prices, *, minimum_seconds=3600, problem=None, wall_seconds=None, leaderboards=None
+    results,
+    prices,
+    *,
+    minimum_seconds=3600,
+    problem=None,
+    wall_seconds=None,
+    leaderboards=None,
+    report_config=None,
 ):
     if (
         not math.isfinite(minimum_seconds)
@@ -766,22 +1098,70 @@ def build_comparison(
     evaluations, filtered = logical_evaluations(
         headers, prices, minimum_seconds, problem, wall_seconds
     )
+    presentation = report_config or load_report_config()
+    omitted = presentation["excluded_models"]
+    pending = presentation.get("awaiting_continuation", {})
+    for e in list(evaluations):
+        if (
+            e["evaluation_id"] in pending
+            and not e["protocol_finished"]
+            and e["segments"][0]["stop_reason"] == "provider_unavailable"
+        ):
+            evaluations.remove(e)
+            filtered.append(
+                {
+                    "root_run_id": e["evaluation_id"],
+                    "reason": "awaiting_provider_continuation",
+                    "detail": pending[e["evaluation_id"]],
+                    "path": e["segments"][0]["path"],
+                }
+            )
+    for e in list(evaluations):
+        exclusion = report_model_key(e["model"]["id"], omitted)
+        if exclusion not in omitted:
+            continue
+        evaluations.remove(e)
+        filtered.append(
+            {
+                "root_run_id": e["evaluation_id"],
+                "reason": "excluded_by_report_configuration",
+                "detail": omitted[exclusion],
+                "model": e["model"]["id"],
+            }
+        )
     if not evaluations:
         raise ValueError("No finalized evaluations match the selected problem and original budget")
     return {
         "schema_version": 1,
         "generator_source_sha256": {
-            name: digest(Path(__file__).with_name(name))
+            name: digest(Path(__file__).parent / name)
             for name in (
                 "comparison.py",
+                "comparison_activity.py",
+                "activity_timing.py",
+                "gateway.py",
                 "comparison_recovery.py",
-                "comparison_plots.py",
+                "usage_recovery.py",
+                "codex_records.py",
                 "comparison_interactive.py",
                 "comparison_report.py",
+                "comparison_view.py",
+                "report_assets/report.js",
+                "report_assets/report.css",
+                "report_assets/gtoc-bench.svg",
+                "report_assets/anthropic.svg",
+                "report_assets/google.svg",
+                "report_assets/openai.svg",
+                "report_assets/claude-spark.svg",
+                "report_assets/antigravity-symbol.svg",
+                "report_assets/upm.svg",
+                "report_assets/auckland.svg",
+                "report_assets/mit.svg",
                 "pricing.py",
             )
         },
         "prices": prices,
+        "presentation": presentation,
         "results_root": str(Path(results).resolve()),
         "minimum_wall_seconds": minimum_seconds,
         "excluded": excluded + filtered,
@@ -794,6 +1174,7 @@ def build_comparison(
         ),
         "policies": {
             "continuations": "always one evaluation; offline gaps removed; original segments preserved",
+            "infrastructure_disqualification": "Trials unable to use the validator and descendants of discarded segments are excluded using hash-bound operator records; native judge failures without feedback are also detected. Replays restore the last usable checkpoint and never inherit discarded work. Discarded provider consumption remains in audit artifacts, outside benchmark metrics.",
             "recovery": "explicit operator records with frozen input hashes, confirmed stop and independent best revalidation; original missing summary/seal remain missing",
             "dispersion": "sample standard deviation across independent root evaluations; unavailable for n=1",
             "curve_average": "stepwise mean and sample SD on the common observed horizon of all repetitions in the pair",
@@ -809,10 +1190,22 @@ def build_comparison(
 
 def export_comparison(results, output, prices=None, **options):
     from .comparison_report import render_report
+    from .comparison_view import TEAM_ICON_DIR
 
     output = Path(output).resolve()
     price_path = Path(prices or ROOT / "analysis/prices.yaml").resolve()
-    report = build_comparison(results, load_prices(price_path), **options)
+    config_path = Path(options.pop("report_config", None) or ROOT / "analysis/report.yaml")
+    report = build_comparison(
+        results,
+        load_prices(price_path),
+        report_config=load_report_config(config_path),
+        **options,
+    )
+    report["historical_team_icon_sha256"] = {
+        path.name: digest(path)
+        for path in sorted(TEAM_ICON_DIR.glob("*"))
+        if path.suffix in {".json", ".ico", ".png", ".svg"}
+    }
     # All derived data stays outside original run directories and their seals.
     for e in report["evaluations"]:
         if any(output.is_relative_to(Path(s["path"])) for s in e["segments"]):
@@ -834,6 +1227,8 @@ def export_comparison(results, output, prices=None, **options):
         str(output),
         "--prices",
         str(price_path),
+        "--report-config",
+        str(config_path.resolve()),
     ]
     for key, flag in (
         ("problem", "--problem"),

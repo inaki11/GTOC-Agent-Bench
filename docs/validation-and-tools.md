@@ -1,5 +1,30 @@
 # Validación y herramientas: revisión del 30 de octubre de 2026
 
+## Comprobación obligatoria antes de cada ejecución (18 de noviembre de 2026)
+
+Cada prueba y continuación ejecuta `gtoc evaluate --json` como UID 1000 dentro
+del contenedor, antes de iniciar el agente y el reloj. Se envían un control
+válido de puntuación conocida y otro inválido por la ruta real de CLI, HTTP,
+controlador, supervisor y juez UID 1001. Se aplica a todos los agentes y modos
+de autenticación, sin opción de omitirla. La prueba positiva de GTOC11 ejecuta
+el binario oficial; comprobar únicamente su hash o devolver un rechazo de
+formato no demostraría que puede ejecutarse.
+
+Los controles se admiten antes del reloj solo una vez, con un identificador
+efímero y el hash exacto esperado. El controlador confirma que el juez recibió
+la petición y que su veredicto coincide con el JSON de la CLI. Se eliminan los archivos temporales antes de iniciar
+el agente; los controles instalados son privados del juez. No se guardan como
+envíos ni alteran la puntuación, los tokens o las curvas del modelo.
+
+Un fallo de permisos, importación, ejecución, transporte o resultado de control
+aborta como infraestructura, con presupuesto íntegro y sin inferencia. Queda
+el diagnóstico en `evaluator-preflight.json` —o en `validator-preflight.json` si
+falla la comprobación protegida previa—, enlazado en la auditoría e incluido
+en `integrity.json`. El timeout del juez en esta prueba es 120 s; la CLI tiene
+un máximo de 180 s por control. Los controles pequeños tardan normalmente mucho
+menos. El preflight acredita el estado inicial; los errores posteriores del
+juez siguen deteniendo la prueba como infraestructura.
+
 ## Evidencia y problema corregido
 
 En la continuación exploratoria `20261030T115001-e11ce7031f5e` se observaron

@@ -9,6 +9,8 @@ import time
 import zlib
 from pathlib import Path
 
+from .activity_timing import agent_marks
+
 SECRET_KEYS = {
     "authorization",
     "proxy-authorization",
@@ -48,6 +50,18 @@ def sanitize(value, redact=redact_text):
 
 def activity(event):
     """A small common vocabulary; retain the complete native event alongside it."""
+    if event.get("event") == "step_update":
+        step = event.get("step_update", {})
+        if isinstance(step, dict):
+            name = step.get("tool_name")
+            return {
+                "kind": "mcp_tool_call" if name == "call_mcp_tool" else step.get("step_type", "agy.step"),
+                "id": f'{step.get("conversation_id")}:{step.get("step_index")}',
+                "phase": {"ACTIVE": "started", "DONE": "completed", "ERROR": "failed"}.get(step.get("state")),
+                "name": name,
+            }
+    if event.get("event") in ("init", "result"):
+        return {"kind": "agy." + event["event"]}
     kind = str(event.get("type", "unknown"))
     item = event.get("item", {})
     item = item if isinstance(item, dict) else {}
@@ -106,6 +120,9 @@ class AgentTrace:
         self.store.append(
             "agent/transcript.jsonl",
             "agent_activity",
+            timeline_fields={"timing_marks": marks}
+            if (marks := list(agent_marks(event or {}, summary)))
+            else None,
             source=self.agent,
             channel=channel,
             activity=summary,

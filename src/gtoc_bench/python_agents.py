@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 from . import ROOT
 from .provider_wait import model_timeout
@@ -18,6 +19,10 @@ def model_settings(config):
         "api_key": "run-scoped-local-only",
         "base_url": "http://127.0.0.1:8765" + ("" if anthropic else "/v1"),
     }
+
+
+def command_marker(identifier, phase):
+    print(json.dumps({"type": "gtoc.command", "id": identifier, "phase": phase}), flush=True)
 
 
 def openhands(config, prompt):
@@ -58,6 +63,15 @@ def mini_swe_agent(config, prompt):
     from minisweagent.environments.local import LocalEnvironment
     from minisweagent.models.litellm_model import LitellmModel
 
+    class TimedEnvironment(LocalEnvironment):
+        def execute(self, action, cwd="", *, timeout=None):
+            identifier = uuid4().hex
+            command_marker(identifier, "started")
+            try:
+                return super().execute(action, cwd, timeout=timeout)
+            finally:
+                command_marker(identifier, "completed")
+
     settings = model_settings(config)
     model = LitellmModel(
         model_name=settings["model"],
@@ -72,7 +86,7 @@ def mini_swe_agent(config, prompt):
     )
     agent = DefaultAgent(
         model,
-        LocalEnvironment(
+        TimedEnvironment(
             cwd="/workspace",
             timeout=660 if config["problem"] in {"gtocx", "gtoc11", "gtoc13"} else 120,
         ),
@@ -92,7 +106,16 @@ def mini_swe_agent(config, prompt):
 
 
 def swe_agent(config, prompt):
+    from sweagent.agent.hooks.abstract import AbstractAgentHook
     from sweagent.run.run_single import RunSingle, RunSingleConfig
+
+    class CommandTiming(AbstractAgentHook):
+        def on_action_started(self, *, step):
+            self.identifier = uuid4().hex
+            command_marker(self.identifier, "started")
+
+        def on_action_executed(self, *, step):
+            command_marker(self.identifier, "completed")
 
     settings = model_settings(config)
     output = Path("/workspace/swe-agent")
@@ -142,6 +165,7 @@ def swe_agent(config, prompt):
         output_dir=output,
     )
     runner = RunSingle.from_config(options)
+    runner.agent.add_hook(CommandTiming())
     runner.run()
     if runner.agent.info.get("exit_status") != "submitted":
         raise RuntimeError("SWE-agent stopped: " + str(runner.agent.info.get("exit_status")))
@@ -151,7 +175,7 @@ def antigravity(config, prompt):
     from google.antigravity import Agent, LocalOpenAIAgentConfig, types
     from google.antigravity.hooks import hooks, policy
 
-    from .antigravity_runtime import run_session
+    from .antigravity_runtime import run_agent, runtime_status
 
     stop_report = {}
 
@@ -226,39 +250,30 @@ def antigravity(config, prompt):
             retry_config=types.RetryConfig(api_retry=types.ModelAPIRetryConfig(max_retries=0)),
             env=environment,
         )
-        async with Agent(options) as agent:
-            session_logged = False
 
-            def log_session():
-                nonlocal session_logged
-                if agent.conversation_id and not session_logged:
-                    print(
-                        json.dumps(
-                            {
-                                "type": "session.started",
-                                "conversation_id": agent.conversation_id,
-                                "resumed": bool(os.environ.get("GTOC_RESUME_SESSION")),
-                            }
-                        ),
-                        flush=True,
-                    )
-                    session_logged = True
+        def native_event(event):
+            print(json.dumps(event), flush=True)
 
-            def emit(event):
-                log_session()
-                print(json.dumps(event), flush=True)
-
-            if os.environ.get("GTOC_RESUME_SESSION"):
-                emit(
-                    {
-                        "type": "session.restored",
-                        "conversation_id": agent.conversation_id,
-                        "requested_session_id": os.environ["GTOC_RESUME_SESSION"],
-                        "restored_steps": len(agent.conversation.history),
-                        "process_memory_restored": False,
+        def factory(session_id):
+            return Agent(
+                options.model_copy(
+                    update={
+                        "conversation_id": session_id,
+                        "session_continuation_mode": types.SessionContinuationMode.RESUME
+                        if session_id
+                        else types.SessionContinuationMode.CREATE_ONLY,
                     }
                 )
-            await run_session(agent, prompt, emit, stop_report)
+            )
+
+        await run_agent(
+            factory,
+            prompt,
+            native_event,
+            stop_report,
+            session_id=os.environ.get("GTOC_RESUME_SESSION"),
+            observe=runtime_status,
+        )
 
     asyncio.run(run())
 

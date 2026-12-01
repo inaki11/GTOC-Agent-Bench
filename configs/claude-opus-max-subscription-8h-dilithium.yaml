@@ -3,7 +3,7 @@ purpose: development
 problem: gtoc12
 agent:
   id: claude_code
-  version: 2.1.308
+  version: 2.1.332
 model:
   id: claude-opus-5-5
   reasoning: max
@@ -20,7 +20,7 @@ hardware:
   cpus: 32
   concurrent_with: 20261030T175140-420e4eb6e6c5
   gpus: none
-  workspace_gb: 8
+  workspace_gb: 12
 budget:
   wall_seconds: 28800
   token_limit: null

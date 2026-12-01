@@ -182,6 +182,8 @@ class FakeProvider:
         overload_retry_after=None,
         hold_after=None,
         idle_after=None,
+        chat_response=None,
+        tool_wait_ms=10000,
     ):
         self.calls = []
         self.cut_streams = cut_streams
@@ -274,7 +276,7 @@ class FakeProvider:
                             arguments = {
                                 "CommandLine": tool_command,
                                 "Cwd": "/workspace",
-                                "WaitMsBeforeAsync": 10000,
+                                "WaitMsBeforeAsync": tool_wait_ms,
                                 "toolSummary": "Integration test",
                                 "toolAction": "Running integration test",
                             }
@@ -306,6 +308,8 @@ class FakeProvider:
                         if tool
                         else [],
                     }
+                    if chat_response is not None:
+                        message = chat_response(body, message)
                     completion = {
                         "id": "chat_" + str(len(provider.calls)),
                         "object": "chat.completion",
@@ -321,7 +325,7 @@ class FakeProvider:
                             "total_tokens": 110,
                         },
                     }
-                    if tool is None:
+                    if not message.get("tool_calls"):
                         message.pop("tool_calls", None)
                         completion["choices"][0]["finish_reason"] = "stop"
                     if body.get("stream"):

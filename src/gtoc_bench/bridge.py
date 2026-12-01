@@ -9,7 +9,9 @@ import hashlib
 import json
 import os
 import queue
+import select
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -95,8 +97,15 @@ class Bridge:
         try:
             while not self.stop.is_set():
                 try:
-                    reply = replies.get(timeout=1)
+                    reply = replies.get(timeout=0.1)
                 except queue.Empty:
+                    if self.config and self.config["agent"]["id"] == "antigravity":
+                        # A queued/buffered request may send no response bytes for
+                        # minutes. Detect TCP close before the first write too.
+                        readable, _, _ = select.select([handler.connection], [], [], 0)
+                        if readable and not handler.connection.recv(1, socket.MSG_PEEK):
+                            self.send("client_disconnected", id=request_id)
+                            break
                     continue
                 if not sent_headers:
                     handler.send_response(reply.get("status", 200))
@@ -149,7 +158,10 @@ class Bridge:
                 agent_id == "claude_code"
                 and config.get("provider", {}).get("auth_method") == "claude_subscription"
             )
-            if host_claude:
+            if config.get("provider", {}).get("auth_method") == "antigravity_subscription":
+                actual = None
+                versions.update(antigravity_execution="host", antigravity_expected_version=expected)
+            elif host_claude:
                 # Runner verifies the pinned official host binary before creating
                 # this container. No Claude executable is used inside it in this
                 # mode (and an unused x86 client may abort under ARM emulation).
@@ -183,7 +195,13 @@ class Bridge:
                 versions[agent_id] = actual
             if actual is not None and expected not in actual.split():
                 raise ValueError(f"Agent version mismatch: expected {expected}, got {actual}")
-            if agent_id == "codex":
+            if (
+                agent_id == "codex"
+                and config["provider"].get("auth_method") != "codex_subscription"
+            ):
+                # Native inference is checked by the authenticated host client.
+                # This container supplies exec-server only; its offline model
+                # catalog cannot describe the account's available models.
                 self.prepare_codex_model(config, codex_catalog, codex_catalog_source)
             probe = subprocess.check_output(
                 [
@@ -396,8 +414,9 @@ class Bridge:
     def prepare_workspace(self):
         self.remember_workspace_owner()
         for path in [Path("/workspace"), *Path("/workspace").rglob("*")]:
-            if not path.is_symlink():
-                os.chown(path, 1000, 1000)
+            info = path.lstat()
+            if not stat.S_ISLNK(info.st_mode) and (info.st_uid, info.st_gid) != (1000, 1000):
+                os.chown(path, 1000, 1000, follow_symlinks=False)
 
     def prepare_agent_caches(self):
         # Hardware imports can initialize plotting libraries. Prepare ownership
@@ -467,6 +486,13 @@ class Bridge:
                         raise RuntimeError(
                             f"Judge control {expected} failed: {result.get('diagnostics')}"
                         )
+            if problem == "gtoc13":
+                # Exercise the scientific judge as its real UID, including its
+                # clean environment. File ownership alone misses runtime aborts.
+                result = self.run_validator(b"{}\n", problem)
+                report["controls"].append({"expected": "invalid", "result": result})
+                if result["status"] != "invalid":
+                    raise RuntimeError(f"Judge control invalid failed: {result.get('diagnostics')}")
             report["status"] = "passed"
         except Exception as exc:
             report["error"] = str(exc)
@@ -495,12 +521,22 @@ class Bridge:
                     "GTOC_JUDGE_TMP": "/judge-tmp",
                     "OPENBLAS_NUM_THREADS": "1",
                     "OMP_NUM_THREADS": "1",
+                    "KMP_AFFINITY": "disabled",
+                    "LD_LIBRARY_PATH": os.environ.get("LD_LIBRARY_PATH", "/opt/conda/lib"),
                 },
             )
             stdout, stderr = proc.communicate(data, timeout=timeout or supervisor_timeout(problem))
             if proc.returncode:
-                raise RuntimeError(f"Protected validator process failed: exit {proc.returncode}")
-            result = json.loads(stdout)
+                result = {
+                    "status": "validator_error",
+                    "score": None,
+                    "diagnostics": [f"Protected validator process failed: exit {proc.returncode}"],
+                    "returncode": proc.returncode,
+                    "stdout": stdout[-8192:].decode(errors="replace"),
+                    "stderr": stderr[-8192:].decode(errors="replace"),
+                }
+            else:
+                result = json.loads(stdout)
         except subprocess.TimeoutExpired:
             result = {
                 "status": "validator_error",
@@ -536,8 +572,15 @@ class Bridge:
             return
         try:
             data = base64.b64decode(frame["body"], validate=True)
-            self.send("validation_phase", id=frame["id"], phase="started")
-            result = self.run_validator(data, (self.config or {}).get("problem", "gtoc12"))
+            preflight = frame.get("preflight") is True
+            self.send("validation_phase", id=frame["id"], phase="started", preflight=preflight)
+            from .evaluator_preflight import JUDGE_SECONDS
+
+            result = self.run_validator(
+                data,
+                (self.config or {}).get("problem", "gtoc12"),
+                **({"timeout": JUDGE_SECONDS} if preflight else {}),
+            )
         except Exception as exc:
             result = {
                 "status": "validator_error",
@@ -552,9 +595,11 @@ class Bridge:
             id=frame["id"],
             phase="finished",
             supervisor_seconds=result["supervisor_seconds"],
+            preflight=frame.get("preflight") is True,
         )
         self.send("verdict", id=frame["id"], result=result)
-        self.request_snapshot("submission", frame["id"])
+        if frame.get("preflight") is not True:
+            self.request_snapshot("submission", frame["id"])
 
     def kill_agent(self):
         # Kill all processes of the agent UID, including detached subprocesses.
@@ -598,10 +643,17 @@ class Bridge:
                         daemon=True,
                     ).start()
                 elif kind == "start_tools" and self.agent is None:
-                    self.prepare_workspace()
-                    self.observe("initial")
-                    self.observing.set()
-                    self.send("tools_ready")
+                    try:
+                        self.send("tools_preparing", phase="workspace_ownership")
+                        self.prepare_workspace()
+                        self.send("tools_preparing", phase="initial_snapshot")
+                        self.observe("initial")
+                        self.observing.set()
+                        self.send("tools_ready")
+                    except Exception as exc:
+                        self.send("fatal", message=f"Container tool preparation failed: {exc}")
+                        self.stop.set()
+                        break
                 elif kind == "reply":
                     with self.pending_lock:
                         if frame["id"] in self.pending:

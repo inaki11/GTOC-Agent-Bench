@@ -477,3 +477,62 @@ def test_native_guard_stops_client_on_controller_loss(tmp_path):
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)
             process.wait(timeout=8)
+
+
+def test_claude_cli_preflight_uses_its_unprivileged_container_transport(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from gtoc_bench.container_tools import cli_preflight
+    from gtoc_bench.storage import RunStore
+
+    store = RunStore(tmp_path / "run")
+    calls = []
+
+    def unavailable(command, **kwargs):
+        calls.append(command)
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"returncode": 1, "output": "PermissionError: cli.py"}).encode(),
+            stderr=b"",
+        )
+
+    monkeypatch.setattr("gtoc_bench.container_tools.subprocess.run", unavailable)
+    with pytest.raises(ValueError, match="cannot call the benchmark CLI"):
+        cli_preflight("gtoc-test", store)
+    assert "1000:1000" in calls[0] and "-s" in calls[0] and "-P" in calls[0]
+    assert (
+        json.loads((store.path / "native-executor-preflight.json").read_text())["model_turns"] == 0
+    )
+
+
+def test_thinking_is_a_response_subset_and_final_reconciliation_is_idempotent(tmp_path):
+    usage = native_usage(tmp_path)
+    model = usage.config["model"]["id"]
+    for output, thinking in [(2, 1), (10, 7), (2, 1)]:
+        usage.record(
+            "message",
+            model,
+            {
+                "input_tokens": 3,
+                "output_tokens": output,
+                "output_tokens_details": {"thinking_tokens": thinking},
+            },
+            complete=True,
+        )
+    for _ in range(2):
+        usage.observe(
+            {
+                "type": "result",
+                "modelUsage": {model: {"inputTokens": 3, "outputTokens": 10, "thinkingTokens": 7}},
+            }
+        )
+    assert usage.budget.tokens == 13
+    assert usage.status()["totals_by_model"][model]["reasoning_tokens"] == 7
+    assert (
+        sum(
+            (e["usage"]["reasoning_tokens"] or 0)
+            for e in read_events(tmp_path / "events.jsonl")
+            if e["type"] == "model_request_finished"
+        )
+        == 7
+    )

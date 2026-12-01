@@ -18,7 +18,7 @@ environment:
   image: gtoc-bench:phase1-cpu-qemu
 hardware:
   gpus: none
-  workspace_gb: 8
+  workspace_gb: 12
 budget:
   wall_seconds: 1800
   token_limit: null

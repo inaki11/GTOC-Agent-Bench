@@ -108,6 +108,91 @@ class StalledProvider:
         self.thread.join(timeout=2)
 
 
+@pytest.mark.parametrize("phase", ["headers", "partial_usage", "fragment"])
+@pytest.mark.parametrize("buffered_recovery", [False, True])
+def test_antigravity_disconnect_cancels_only_its_transport_and_keeps_usage(
+    tmp_path, phase, buffered_recovery
+):
+    from test_provider_wait import PauseFixture
+
+    provider = StalledProvider(phase)
+    cfg = load_config(ROOT / "configs/antigravity-openai.yaml")
+    # Exercise the same admission with the Responses usage parser too. The SDK
+    # chat protocol is covered by the released-client/container integration.
+    cfg["provider"].update(protocol="responses", base_url=provider.url)
+    cfg["recovery"]["clock_policy"] = "provider_wait" if buffered_recovery else "continuous_wall"
+    budget, store = Budget(30), RunStore(tmp_path)
+    budget.start()
+    store.clock = budget.timeline_elapsed
+    gateway = Gateway(cfg, "synthetic-only", store, budget)
+    if buffered_recovery:
+        gateway.provider_wait = PauseFixture(budget)
+        gateway.provider_recovery = {
+            "state": "recovered",
+            "outcome": "recovered",
+            "cause": "old-outage",
+        }
+    data = json.dumps({"model": cfg["model"]["id"], "stream": True}).encode()
+    responses, failures = [], []
+
+    def run(identity):
+        try:
+            gateway.proxy(
+                "/responses",
+                {},
+                data,
+                lambda *args: responses.append(args),
+                client_request_id=identity,
+            )
+        except BaseException as exc:
+            failures.append(exc)
+
+    worker = threading.Thread(target=run, args=("active",))
+    worker.start()
+    try:
+        assert provider.arrived.wait(3)
+        if phase == "partial_usage":
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline:
+                traces = list((tmp_path / "requests").glob("*/response.jsonl.gz"))
+                if traces and traces[0].stat().st_size:
+                    break
+                time.sleep(0.01)
+        # Cancelling a queued helper must not close the live inference.
+        queued = gateway.receive("helper", "/responses")
+        gateway.cancel_request("helper")
+        gateway.proxy(
+            "/responses", {}, data, lambda *_: None, client_request_id="helper", admission=queued
+        )
+        assert not provider.disconnected.is_set()
+        gateway.cancel_request("active")
+        assert provider.disconnected.wait(2)
+        worker.join(2)
+        assert not worker.is_alive() and not failures
+        assert budget.reason is None and not gateway.closing.is_set()
+        usage = json.loads(next((tmp_path / "requests").glob("*/usage.json")).read_text())
+        assert usage["quality"] == ("partial" if phase == "partial_usage" else "unknown")
+        assert usage["input_tokens"] == (10 if phase == "partial_usage" else 0)
+        metadata = json.loads(next((tmp_path / "requests").glob("*/metadata.json")).read_text())
+        assert metadata["cancellation"]["reason"] == "client_disconnected"
+        assert not metadata["response_trace"]["complete"]
+        # A new independent request still reaches upstream after the cancellation.
+        provider.arrived.clear()
+        worker = threading.Thread(target=run, args=("next",))
+        worker.start()
+        assert provider.arrived.wait(2) and provider.calls == 2
+        gateway.cancel_request("next")
+        worker.join(2)
+        assert not worker.is_alive() and not failures and budget.reason is None
+        if buffered_recovery:
+            assert gateway.provider_recovery["state"] == "recovered"
+    finally:
+        gateway.cancel()
+        worker.join(3)
+        gateway.close()
+        provider.close()
+
+
 @pytest.mark.parametrize("phase", ["headers", "stream", "fragment", "json", "partial_usage"])
 @pytest.mark.parametrize("reason", ["time_limit", "token_limit", "operator_cancelled"])
 def test_budget_actively_closes_silent_connection(tmp_path, phase, reason):

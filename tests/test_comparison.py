@@ -1,6 +1,5 @@
 """Independent trials, continuation accounting, pricing and historical insertion."""
 
-import importlib.util
 import json
 import os
 import re
@@ -11,7 +10,13 @@ import sys
 import pytest
 import yaml
 
-from gtoc_bench.comparison import build_comparison, digest, export_comparison, historical_table
+from gtoc_bench.comparison import (
+    build_comparison,
+    digest,
+    export_comparison,
+    historical_table,
+    load_report_config,
+)
 from gtoc_bench.comparison_interactive import SCRIPT, SCRIPT_HASH
 from gtoc_bench.pricing import PriceLedger, load_prices
 from gtoc_bench.storage import RunStore, read_events, write_json
@@ -53,6 +58,7 @@ def fixture_run(
     agent="codex",
     version="0.164.0",
     model="test-model",
+    usage=None,
 ):
     path = base / rid
     store = RunStore(path)
@@ -75,7 +81,7 @@ def fixture_run(
         },
     )
     store.event("run_started", elapsed_seconds=0)
-    usage = {
+    usage = usage or {
         "input_tokens": tokens,
         "output_tokens": 0,
         "cached_input_tokens": 0,
@@ -189,6 +195,86 @@ def fixture_recovered_run(base, rid="recovered", score=30):
         },
     )
     return path, record
+
+
+def test_research_time_extension_is_not_compared_as_original_budget(tmp_path):
+    parent = fixture_run(tmp_path, "parent", 20, stop="time_limit")
+    child = fixture_run(
+        tmp_path,
+        "child",
+        30,
+        parent=parent,
+        wall=30,
+        elapsed=30,
+        prior_seconds=100,
+        prior_tokens=100,
+    )
+    path = child / "continuation.json"
+    lineage = json.loads(path.read_text())
+    lineage["budget_extensions"] = [
+        {"parent_run_id": parent.name, "additional_seconds": 30, "reason": "Technical recovery"}
+    ]
+    write_json(path, lineage)
+    fixture_run(tmp_path, "unmodified", 10)
+    report = build_comparison(tmp_path, catalog(), minimum_seconds=1)
+    assert [x["evaluation_id"] for x in report["evaluations"]] == ["parent", "unmodified"]
+    original = report["evaluations"][0]
+    assert original["best_score"] == 20 and original["observed_seconds"] == 100
+    assert [segment["run_id"] for segment in original["segments"]] == ["parent"]
+    assert any("explicit time extension" in note for note in original["price_notes"])
+    assert {
+        "root_run_id": "parent",
+        "reason": "explicit_research_time_extension",
+        "excluded_segment_run_ids": ["child"],
+        "original_budget_prefix_included": True,
+    } in report["excluded"]
+
+
+def test_extension_excludes_all_descendants_but_preserves_earlier_continuation(tmp_path):
+    parent = fixture_run(tmp_path, "parent", 10, elapsed=40, stop="infrastructure_failure")
+    child = fixture_run(
+        tmp_path,
+        "child",
+        20,
+        parent=parent,
+        wall=60,
+        elapsed=60,
+        prior_seconds=40,
+        prior_tokens=100,
+    )
+    extension = fixture_run(
+        tmp_path,
+        "extension",
+        30,
+        parent=child,
+        wall=30,
+        elapsed=30,
+        prior_seconds=100,
+        prior_tokens=200,
+    )
+    path = extension / "continuation.json"
+    lineage = json.loads(path.read_text())
+    lineage["budget_extensions"] = [{"parent_run_id": "child", "additional_seconds": 30}]
+    write_json(path, lineage)
+    later = fixture_run(
+        tmp_path,
+        "later",
+        40,
+        parent=extension,
+        wall=30,
+        elapsed=30,
+        prior_seconds=130,
+        prior_tokens=300,
+    )
+    lineage = json.loads((later / "continuation.json").read_text())
+    lineage["budget_extensions"] = [{"parent_run_id": "child", "additional_seconds": 30}]
+    write_json(later / "continuation.json", lineage)
+    report = build_comparison(tmp_path, catalog(), minimum_seconds=1)
+    assert len(report["evaluations"]) == 1
+    evaluation = report["evaluations"][0]
+    assert evaluation["best_score"] == 20 and evaluation["observed_seconds"] == 100
+    assert [s["run_id"] for s in evaluation["segments"]] == ["parent", "child"]
+    assert report["excluded"][0]["excluded_segment_run_ids"] == ["extension", "later"]
 
 
 @pytest.mark.parametrize("compressed", [False, True])
@@ -346,6 +432,66 @@ def test_latest_late_verdict_replaces_provisional_error_and_keeps_receipt_time(t
     )
     result = build_comparison(tmp_path, catalog(), minimum_seconds=1)["evaluations"][0]
     assert result["candidate_count"] == 1 and result["points"][0]["seconds"] == 8
+    assert result["activity"]["admissions_per_decile"] == [1] + [0] * 9
+    assert result["activity"]["improvements_per_decile"] == [1] + [0] * 9
+
+
+def test_improvements_keep_the_previous_best_and_count_all_admitted_submissions(tmp_path):
+    parent = fixture_run(tmp_path, "parent", 10, elapsed=42, receipt=8, stop="provider_unavailable")
+    child = fixture_run(
+        tmp_path,
+        "child",
+        10,
+        elapsed=58,
+        wall=58,
+        parent=parent,
+        prior_seconds=42,
+        prior_tokens=100,
+        receipt=10,
+    )
+    store = RunStore(child)
+    for sid, status, score, when in [
+        ("lower", "valid", 9, 11),
+        ("invalid", "invalid", 99, 15),
+        ("better", "valid", 12, 28),
+    ]:
+        # The actual receipt can fall across the boundary from its acceptance log entry.
+        store.event("submission_accepted", elapsed_seconds=when - 0.001, submission_id=sid)
+        store.event(
+            "submission_evaluated",
+            elapsed_seconds=when + 1,
+            submission_id=sid,
+            verdict={
+                "status": status,
+                "score": score,
+                "received_elapsed_seconds": when,
+                "known_tokens": 100,
+            },
+        )
+    store.event("submission_accepted", elapsed_seconds=35, submission_id="pending")
+    store.event("submission_accepted", elapsed_seconds=57.9, submission_id="cut")
+    store.event(
+        "submission_rejected",
+        elapsed_seconds=58,
+        submission_id="cut",
+        reason="cutoff_during_persistence",
+    )
+    store.event(
+        "submission_evaluated",
+        elapsed_seconds=0,
+        submission_id="control",
+        preflight=True,
+        verdict={"status": "valid", "score": 150, "received_elapsed_seconds": 0},
+    )
+    store.write(
+        "summary.json", json.loads((child / "summary.json").read_bytes()) | {"best_score": 12}
+    )
+    (evaluation,) = build_comparison(tmp_path, catalog(), minimum_seconds=1)["evaluations"]
+    counts = evaluation["validations"]
+    assert counts["attempts"] == 6 and counts["valid"] == 4 and counts["without_verdict"] == 1
+    assert counts["improvements"] == 2 and counts["improvement_fraction"] == pytest.approx(2 / 6)
+    assert evaluation["activity"]["admissions_per_decile"] == [1, 0, 0, 0, 0, 3, 0, 2, 0, 0]
+    assert evaluation["activity"]["improvements_per_decile"] == [1, 0, 0, 0, 0, 0, 0, 1, 0, 0]
 
 
 def test_missing_parent_forks_bad_offsets_conflicting_copies_and_cycles_fail(tmp_path):
@@ -517,6 +663,36 @@ def test_historical_positions_ignore_other_agent_rows_and_handle_ties(tmp_path):
     assert [g["historical_rank_mean"] for g in groups] == [1, 2, 2]
     assert [g["historical_rank_best"] for g in groups] == [1, 2, 2]
     assert next(r for r in table["rows"] if r["name"] == "Human B")["historical_rank"] == 2
+
+
+@pytest.mark.parametrize(
+    ("cached", "details", "unknown"),
+    [
+        (None, {}, True),
+        (0, {}, True),  # Older runs recorded zero even when Parley omitted the field.
+        (0, {"prompt_tokens_details": {"cached_tokens": 0}}, False),
+    ],
+)
+def test_absent_cache_usage_is_reported_as_unknown(tmp_path, cached, details, unknown):
+    fixture_run(
+        tmp_path,
+        "run",
+        30,
+        usage={
+            "input_tokens": 100,
+            "output_tokens": 0,
+            "cached_input_tokens": cached,
+            "quality": "reported",
+            "raw": {"prompt_tokens": 100} | details,
+        },
+    )
+    (trial,) = build_comparison(tmp_path, catalog(), minimum_seconds=1)["evaluations"]
+    assert trial["known_tokens"] == 100
+    assert trial["known_usd"] == pytest.approx(0.0002)
+    assert trial["token_breakdown"].get("input_with_unknown_cache", 0) == (100 if unknown else 0)
+    assert trial["price_partial"] is unknown
+    assert not trial["axis_status"]["known_tokens"]["partial"]
+    assert any("Unknown input cache usage" in note for note in trial["price_notes"]) is unknown
 
 
 def test_pricing_cache_categories_long_context_and_no_reasoning_double_count():
@@ -711,6 +887,84 @@ def test_anthropic_api_usage_prices_both_cache_ttls_without_native_deduplication
     assert ledger.charge("test-model", "api-two", usage) == pytest.approx(expected)
 
 
+def test_openai_cache_writes_use_the_reported_retention():
+    ledger = PriceLedger(catalog())
+    usage = {
+        "input_tokens": 100,
+        "cached_input_tokens": 40,
+        "output_tokens": 10,
+        "raw": {
+            "input_tokens_details": {
+                "cache_write_tokens": 20,
+                "cache_write_tokens_details": {"ttl_30m_tokens": 8, "ttl_12h_tokens": 12},
+            }
+        },
+    }
+    price = ledger.charge("test-model", "request", usage)
+    assert ledger.priced_tokens == {
+        "input": 40,
+        "cached_input": 40,
+        "cache_write": 8,
+        "cache_write_long": 12,
+        "output": 10,
+    }
+    assert price == pytest.approx((40 * 2 + 40 * 0.2 + 8 * 2.5 + 12 * 4 + 10 * 10) / 1e6)
+    assert sum(ledger.category_usd.values()) == pytest.approx(price)
+    assert not ledger.estimated
+
+
+def test_fable_charge_matches_official_client_receipt_across_native_updates():
+    # Aggregate counters and list-price USD from the completed GTOC12 CLI result.
+    ledger = PriceLedger(
+        {
+            "models": {
+                "claude-fable-5-1": {
+                    "input": 10,
+                    "cached_input": 0.25,
+                    "cache_write": 12.5,
+                    "cache_write_long": 20,
+                    "output": 50,
+                }
+            }
+        }
+    )
+    raw = {
+        "input_tokens": 4770,
+        "cache_read_input_tokens": 46696821,
+        "cache_creation_input_tokens": 489207,
+        "cache_creation": {"ephemeral_1h_input_tokens": 489207, "ephemeral_5m_input_tokens": 0},
+        "output_tokens": 7,
+    }
+    usage = {
+        "source": "official_claude_cli",
+        "input_tokens": 47190798,
+        "output_tokens": 7,
+        "cached_input_tokens": 46696821,
+        "raw": raw,
+    }
+    first = ledger.charge("claude-fable-5-1", "m", usage)
+    final = ledger.charge(
+        "claude-fable-5-1",
+        "m",
+        usage
+        | {
+            "input_tokens": 0,
+            "output_tokens": 393478,
+            "raw": raw | {"output_tokens": 393485},
+        },
+    )
+    assert ledger.category_usd == pytest.approx(
+        {
+            "input": 0.0477,
+            "cached_input": 11.67420525,
+            "cache_write": 0,
+            "cache_write_long": 9.78414,
+            "output": 19.67425,
+        }
+    )
+    assert first + final == pytest.approx(41.18029525)
+
+
 def test_prices_are_offline_editable_finite_and_missing_rates_are_not_free(tmp_path):
     path = tmp_path / "prices.yaml"
     path.write_text(yaml.safe_dump(catalog()))
@@ -750,7 +1004,7 @@ def test_missing_price_has_explicit_coverage_without_hiding_other_axes(tmp_path)
     assert price["total_series"] == 2 and price["plotted_series"] == 1
     assert len(price["missing_series"]) == 1
     assert "unpriced-model" in price["missing_series"][0]["reason"]
-    assert "Falta tarifa" in price["missing_series"][0]["reason"]
+    assert "Missing API rate" in price["missing_series"][0]["reason"]
 
 
 def test_priced_repetitions_stay_visible_when_another_repetition_has_no_price(tmp_path):
@@ -792,12 +1046,10 @@ def test_repricing_changes_cost_without_changing_scores_tokens_or_source_files(t
     assert before == {p.name: digest(p) for p in run.iterdir() if p.is_file()}
 
 
-@pytest.mark.skipif(
-    importlib.util.find_spec("matplotlib") is None, reason="Requires the analysis extra"
-)
-def test_cli_report_exports_all_four_figures_and_preserves_canonical_inputs(tmp_path):
+def test_cli_report_is_interactive_offline_and_preserves_canonical_inputs(tmp_path):
     base, output = tmp_path / "results", tmp_path / "comparison"
-    fixture_run(base, "one", 10)
+    one = fixture_run(base, "one", 10)
+    RunStore(one).event("submission_accepted", elapsed_seconds=25, submission_id="no-verdict")
     fixture_run(base, "two", 20)
     fixture_recovered_run(base)
     fixture_run(base, "swe", 15, agent="swe_agent", version="1.1.0")
@@ -853,39 +1105,46 @@ def test_cli_report_exports_all_four_figures_and_preserves_canonical_inputs(tmp_
     group = data["panels"][0]["groups"][0]
     assert group["maximum_scores"]["mean"] == 20
     assert group["recovered_evaluations"] == 1
-    assert len(list((output / "figures").iterdir())) == 10
+    assert not (output / "figures").exists()
     assert len(list((output / "evaluations").iterdir())) == 5
-    assert (output / "summary.csv").is_file() and (output / "curves.csv").is_file()
+    for name in ("summary.csv", "runs.csv", "curves.csv", "coverage.csv", "harnesses.csv"):
+        assert (output / name).is_file()
     html = (output / "index.html").read_text()
+    # One fixed script authorized by hash; the data block is inert JSON.
     assert html.count("<script>") == 1 and f"<script>{SCRIPT}</script>" in html
     assert f"script-src 'sha256-{SCRIPT_HASH}'" in html and "connect-src 'none'" in html
-    assert html.count('class="interactive-chart"') == 5
-    assert html.count("data-series-button=") == 14  # 3 per main chart, 2 harness rows.
-    assert html.count('disabled title="Falta tarifa') == 1
-    ids = re.findall(r'\bid="([^"]+)"', html)
-    assert len(ids) == len(set(ids))
-    references = re.findall(r'(?:xlink:)?href="#([^"]+)"', html)
-    references += re.findall(r"url\(#([^)]*)\)", html)
-    assert set(references) <= set(ids)
-    for name in ("maximum", "time", "tokens", "price", "harnesses"):
-        assert f'id="gtoc12-1-{name}-chart"' in html
-        assert f"gtoc12-1-{name}-svg-series-0-" in html
-    for layer in ("samples", "bar-0", "error-0", "score", "tick"):
-        assert f'id="series-0-{layer}"' in (output / "figures/gtoc12-1-maximum.svg").read_text()
-    for layer in ("mean", "trial-0", "trial-1", "band", "legend-handle", "legend-text"):
-        assert f'id="series-0-{layer}"' in (output / "figures/gtoc12-1-time.svg").read_text()
-    assert "Cierre recuperado:" in html and "Auditoría individual no disponible" in html
-    assert "#gtoc12-1" in html and 'id="gtoc12-1"' in html
-    assert "recovered_evaluations" in (output / "summary.csv").read_text()
-    assert (output / "coverage.csv").is_file()
-    assert "3/3" in html and "Disponibilidad de las gráficas" in html
-    assert "2/3 series" in html and "Falta tarifa en la plantilla para: unpriced-model" in html
-    assert "unpriced-model" in (output / "figures/gtoc12-1-price.svg").read_text()
+    payload = re.search(r'<script type="application/json" id="report-data">(.*?)</script>', html)
+    view = json.loads(payload[1])
+    pairs = {p["key"]: p for p in view["pairs"]}
+    assert pairs["codex/test-model/max"]["tier"] == "primary"
+    assert pairs["swe_agent/test-model/max"]["tier"] == "secondary"
+    assert pairs["swe_agent/test-model/max"]["dashed"]
+    assert pairs["swe_agent/test-model/max"]["slot"] == pairs["codex/test-model/max"]["slot"]
+    panel = view["panels"][0]
+    assert panel["pairs"]["codex/test-model/max"]["n"] == 3
+    validations = panel["pairs"]["codex/test-model/max"]["validations"]
+    assert validations["attempts"] == 4 and validations["attempts_per_run"] == 4 / 3
+    assert validations["improvements"] == 3 and validations["improvement_fraction"] == 3 / 4
+    assert validations["by_decile"][1] == {"improvements": 3, "attempts": 3, "runs": 3}
+    assert validations["by_decile"][2] == {"improvements": 0, "attempts": 1, "runs": 1}
+    assert validations["by_decile"][3] == {"improvements": 0, "attempts": 0, "runs": 0}
+    assert panel["pairs"]["codex/test-model/max"]["recovered"] == 1
+    assert panel["pairs"]["codex/unpriced-model/max"]["curves"]["u"]["rows"] is None
+    assert "Missing API rate" in panel["pairs"]["codex/unpriced-model/max"]["curves"]["u"]["reason"]
+    assert [r["agent_name"] for r in panel["harness"][0]["rows"]] == ["Codex", "SWE-agent"]
+    run = view["runs"]["one"]
+    assert sum(run["category_usd"].values()) == pytest.approx(run["usd"])
+    assert sum(run["priced_tokens"].values()) == run["tokens"]
+    assert view["runs"]["unpriced"]["category_usd"] is None
+    assert run["breakdown"] == {"input": 100, "cached_input": 0, "output": 0, "reasoning": 0}
+    assert run["milestones"] == 1 and run["points"][0][3] == 10
+    assert run["segments"][0]["audit"].endswith("one/exports/audit.html")
+    assert view["runs"]["recovered"]["segments"][0]["audit"] is None
+    summary = (output / "summary.csv").read_text()
+    assert "mean_output_tokens" in summary and "recovered_evaluations" in summary
+    assert "primary" in summary and "secondary" in summary
     comparison = data["panels"][0]["harness_comparisons"][0]
     assert [h["maximum_scores"]["mean"] for h in comparison["harnesses"]] == [20, 15]
-    assert (output / "harnesses.csv").is_file()
-    assert 'id="gtoc12-1-harnesses"' in html
-    assert "SWE-agent" in (output / "figures/gtoc12-1-harnesses.svg").read_text()
     assert before == {str(p): digest(p) for p in base.rglob("*") if p.is_file()}
     # Regenerating a former multi-panel directory removes stale generated
     # figures, keeps unrelated files, and reproduces the same derived data.
@@ -898,6 +1157,7 @@ def test_cli_report_exports_all_four_figures_and_preserves_canonical_inputs(tmp_
         output / "evaluations/obsolete.json",
     ]
     for path in stale:
+        path.parent.mkdir(exist_ok=True)
         path.write_text("Obsolete generated artifact")
     notes = output / "operator-notes.txt"
     notes.write_text("Keep this file")
@@ -912,3 +1172,223 @@ def test_cli_report_exports_all_four_figures_and_preserves_canonical_inputs(tmp_
     assert before == {str(p): digest(p) for p in base.rglob("*") if p.is_file()}
     with pytest.raises(ValueError, match="outside original"):
         export_comparison(base, base / "one/exports/comparison", prices, minimum_seconds=1)
+
+
+@pytest.mark.parametrize("recorded_model", ["light-model", "light-model-xhigh"])
+def test_report_configuration_omits_models_without_touching_their_runs(tmp_path, recorded_model):
+    fixture_run(tmp_path, "kept", 10)
+    dropped = fixture_run(tmp_path, "dropped", 99, model=recorded_model)
+    before = {p.name: digest(p) for p in dropped.iterdir() if p.is_file()}
+    config = tmp_path / "report.yaml"
+    config.write_text(
+        yaml.safe_dump(
+            {
+                "schema_version": 1,
+                "primary_agents": ["codex"],
+                "excluded_models": {"light-model": "Not relevant"},
+            }
+        )
+    )
+    report = build_comparison(
+        tmp_path, catalog(), minimum_seconds=1, report_config=load_report_config(config)
+    )
+    assert [e["evaluation_id"] for e in report["evaluations"]] == ["kept"]
+    assert [g["model"] for g in report["panels"][0]["groups"]] == ["test-model"]
+    excluded = [e for e in report["excluded"] if e["reason"] == "excluded_by_report_configuration"]
+    assert excluded == [
+        {
+            "root_run_id": "dropped",
+            "reason": "excluded_by_report_configuration",
+            "detail": "Not relevant",
+            "model": recorded_model,
+        }
+    ]
+    assert before == {p.name: digest(p) for p in dropped.iterdir() if p.is_file()}
+    config.write_text(yaml.safe_dump({"schema_version": 1, "excluded_models": ["light-model"]}))
+    with pytest.raises(ValueError, match="excluded_models"):
+        load_report_config(config)
+
+
+def test_provider_interruption_is_reinstated_once_after_completed_continuation(tmp_path):
+    root = fixture_run(tmp_path, "pending", 0, elapsed=40, stop="provider_unavailable")
+    fixture_run(tmp_path, "finished-zero", 0)
+    config = load_report_config() | {"awaiting_continuation": {"pending": "HTTP 529"}}
+    before = build_comparison(tmp_path, catalog(), minimum_seconds=1, report_config=config)
+    assert [e["evaluation_id"] for e in before["evaluations"]] == ["finished-zero"]
+    assert any(e.get("root_run_id") == "pending" for e in before["excluded"])
+    fixture_run(
+        tmp_path,
+        "restored",
+        15,
+        wall=60,
+        elapsed=60,
+        parent=root,
+        prior_seconds=40,
+        prior_tokens=100,
+        stop="time_limit",
+    )
+    after = build_comparison(tmp_path, catalog(), minimum_seconds=1, report_config=config)
+    trials = {e["evaluation_id"]: e for e in after["evaluations"]}
+    assert set(trials) == {"finished-zero", "pending"}
+    assert trials["pending"]["best_score"] == 15
+    assert trials["pending"]["observed_seconds"] == 100
+    assert not any(e.get("root_run_id") == "pending" for e in after["excluded"])
+
+
+def test_token_breakdown_keeps_cache_and_reasoning_as_subsets(tmp_path):
+    run = fixture_run(tmp_path, "one", 10, tokens=1000)
+    store = RunStore(run)
+    store.event(
+        "model_request_finished",
+        elapsed_seconds=6,
+        request_id="request2",
+        usage={
+            "input_tokens": 500,
+            "output_tokens": 300,
+            "cached_input_tokens": 400,
+            "reasoning_tokens": 120,
+            "quality": "reported",
+            "raw": {},
+        },
+    )
+    # Native Claude: a later update of the same response repeats its cache reads
+    # with no new input; only the first observation adds them.
+    native = {"source": "official_claude_cli", "accounting_schema": 2, "scope": "response"}
+    for elapsed, incoming, outgoing in [(7, 500, 0), (8, 0, 50)]:
+        store.event(
+            "model_request_finished",
+            elapsed_seconds=elapsed,
+            request_id="request3",
+            usage=native
+            | {
+                "input_tokens": incoming,
+                "output_tokens": outgoing,
+                "cached_input_tokens": 400,
+                "quality": "reported",
+                "raw": {"input_tokens": 100, "cache_read_input_tokens": 400, "output_tokens": 50},
+            },
+        )
+    summary = json.loads((run / "summary.json").read_text())
+    write_json(run / "summary.json", summary | {"known_tokens": 2350})
+    evaluation = build_comparison(tmp_path, catalog(), minimum_seconds=1)["evaluations"][0]
+    assert evaluation["known_tokens"] == 2350
+    assert evaluation["token_breakdown"] == {
+        "input": 2000,
+        "cached_input": 800,
+        "output": 350,
+        "reasoning": 120,
+        "unclassified_output": 50,
+    }
+
+
+def disqualify(base, run):
+    write_json(
+        base / "disqualified-runs.json",
+        {
+            "schema_version": 1,
+            "runs": {
+                run.name: {
+                    "reason": "The container CLI was unreadable to UID1000 from launch",
+                    "manifest_sha256": digest(run / "manifest.json"),
+                    "summary_sha256": digest(run / "summary.json"),
+                }
+            },
+        },
+    )
+
+
+def test_discover_includes_archived_runs_but_not_setup_attempts(tmp_path):
+    from gtoc_bench.comparison import discover
+
+    archived = fixture_run(tmp_path / "collection" / "archive" / "runs", "archived", 10)
+    fixture_run(tmp_path / "collection" / "archive" / "setup-attempts", "setup", 20)
+    headers, _, _ = discover(tmp_path)
+    assert set(headers) == {archived.name}
+
+
+def test_disqualification_removes_all_copies_and_their_continuations(tmp_path):
+    from gtoc_bench.comparison import discover
+
+    fixture_run(tmp_path, "kept", 10)
+    bad = fixture_run(tmp_path, "bad", 100)
+    child = fixture_run(tmp_path, "tainted-child", 200, parent=bad)
+    fixture_run(tmp_path, "tainted-grandchild", 300, parent=child)
+    shutil.copytree(bad, tmp_path / "another-copy")
+    original = (bad / "summary.json").read_bytes()
+    disqualify(tmp_path, bad)
+    headers, excluded, _ = discover(tmp_path)
+    assert set(headers) == {"kept"}
+    assert sum(e["reason"] == "disqualified_infrastructure" for e in excluded) == 2
+    assert {e["run_id"] for e in excluded if e["reason"] == "depends_on_disqualified_run"} == {
+        "tainted-child",
+        "tainted-grandchild",
+    }
+    assert (bad / "summary.json").read_bytes() == original
+    comparison = build_comparison(tmp_path, catalog(), minimum_seconds=0)
+    assert [e["evaluation_id"] for e in comparison["evaluations"]] == ["kept"]
+
+
+def test_replay_from_valid_checkpoint_does_not_inherit_the_discarded_branch(tmp_path):
+    root = fixture_run(
+        tmp_path, "valid-prefix", 10, elapsed=40, wall=100, tokens=40, stop="infrastructure_failure"
+    )
+    bad = fixture_run(
+        tmp_path,
+        "bad-segment",
+        999,
+        elapsed=60,
+        wall=60,
+        tokens=999,
+        parent=root,
+        prior_seconds=40,
+        prior_tokens=40,
+    )
+    good = fixture_run(
+        tmp_path,
+        "replay",
+        20,
+        elapsed=60,
+        wall=60,
+        tokens=60,
+        parent=root,
+        prior_seconds=40,
+        prior_tokens=40,
+    )
+    disqualify(tmp_path, bad)
+    result = build_comparison(tmp_path, catalog(), minimum_seconds=0)
+    (evaluation,) = result["evaluations"]
+    assert [s["run_id"] for s in evaluation["segments"]] == [root.name, good.name]
+    assert evaluation["best_score"] == 20
+    assert evaluation["known_tokens"] == 100
+
+
+def test_disqualification_rejects_a_changed_manifest_or_summary(tmp_path):
+    from gtoc_bench.comparison import discover
+
+    bad = fixture_run(tmp_path, "bad", 100)
+    disqualify(tmp_path, bad)
+    summary = json.loads((bad / "summary.json").read_text())
+    summary["known_tokens"] = 999
+    write_json(bad / "summary.json", summary)
+    with pytest.raises(ValueError, match="Disqualified run metadata changed"):
+        discover(tmp_path)
+
+
+@pytest.mark.parametrize("feedback_status", ["valid", "invalid", "unverified"])
+def test_protected_validator_failure_without_feedback_is_automatically_discarded(
+    tmp_path, feedback_status
+):
+    from gtoc_bench.comparison import discover
+
+    bad = fixture_run(tmp_path, "validator-broken", None, stop="infrastructure_failure")
+    events = list(read_events(bad / "events.jsonl"))
+    events[-1]["verdict"]["status"] = "validator_error"
+    (bad / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in events))
+    RunStore(bad).event("validator_failure", diagnostics=["Native process aborted"])
+    headers, excluded, _ = discover(tmp_path)
+    assert not headers and excluded[0]["reason"] == "disqualified_infrastructure"
+    # A bounded numerical verification is feedback too; a native crash is not.
+    RunStore(bad).event(
+        "validation_late_verdict", verdict={"status": feedback_status, "score": None}
+    )
+    assert "validator-broken" in discover(tmp_path)[0]

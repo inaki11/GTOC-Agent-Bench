@@ -7,6 +7,8 @@ from pathlib import Path
 
 import yaml
 
+CATEGORIES = ("input", "cached_input", "cache_write", "cache_write_long", "output")
+
 
 def load_prices(path):
     raw = Path(path).read_bytes()
@@ -52,11 +54,22 @@ def load_prices(path):
     return data | {"sha256": hashlib.sha256(raw).hexdigest()}
 
 
+def cache_read_tokens(usage):
+    """Keep unknown cache reads distinct, including in older Chat Completions logs."""
+    cached = usage.get("cached_input_tokens")
+    raw = usage.get("raw") or {}
+    if cached == 0 and "prompt_tokens" in raw:
+        details = raw.get("prompt_tokens_details")
+        if not isinstance(details, dict) or type(details.get("cached_tokens")) is not int:
+            return None
+    return cached
+
+
 def counts(usage):
     """Input includes cache reads/writes; reasoning is already in output."""
-    incoming, cached, outgoing = (
-        usage.get(k) or 0 for k in ("input_tokens", "cached_input_tokens", "output_tokens")
-    )
+    incoming = usage.get("input_tokens") or 0
+    outgoing = usage.get("output_tokens") or 0
+    cached = cache_read_tokens(usage) or 0
     if any(type(v) is not int or v < 0 for v in (incoming, cached, outgoing)):
         raise ValueError("Invalid token counts")
     raw = usage.get("raw") or {}
@@ -77,13 +90,18 @@ def counts(usage):
     else:
         details = raw.get("input_tokens_details") or {}
         writes = details.get("cache_write_tokens", 0) or 0
+        ttl = details.get("cache_write_tokens_details") or {}
+        long_write = ttl.get("ttl_12h_tokens", 0) or 0
         vector = {
             "input": incoming - cached - writes,
             "cached_input": cached,
-            "cache_write": writes,
-            "cache_write_long": 0,
+            "cache_write": writes - long_write,
+            "cache_write_long": long_write,
             "output": outgoing,
         }
+    short_key = "ephemeral_5m_input_tokens" if anthropic else "ttl_30m_tokens"
+    if short_key in ttl and ttl[short_key] != vector["cache_write"]:
+        raise ValueError("Cache write TTL counts disagree with the total")
     if any(type(v) is not int or v < 0 for v in vector.values()):
         raise ValueError("Inconsistent token/cache counts")
     return vector
@@ -95,6 +113,9 @@ class PriceLedger:
         self.requests = {}
         self.native_totals = {}
         self.notes = set()
+        self.priced_tokens = dict.fromkeys(CATEGORIES, 0)
+        self.category_usd = dict.fromkeys(CATEGORIES, 0.0)
+        self.estimated = False
 
     def charge(self, model, request_id, usage, metadata=None):
         """Cost of this usage delta, avoiding repeated native message observations."""
@@ -103,23 +124,30 @@ class PriceLedger:
             return 0.0
         canonical = self.catalog.get("aliases", {}).get(model, model)
         if canonical != model:
-            self.notes.add(f"Alias de precio explícito: {model} → {canonical}")
+            self.notes.add(f"{model} uses the rates for {canonical}.")
         rate = self.catalog["models"].get(canonical)
         if rate is None:
-            self.notes.add(f"Sin tarifa para {model}")
+            self.notes.add(f"No API rate for {model}")
             return None
         if usage.get("upstream_verified") is False:
-            self.notes.add("Consumo reportado por el puente; sin verificación upstream")
+            self.notes.add("Usage was reported by the bridge and could not be verified with the provider.")
         incoming = usage.get("input_tokens") or 0
         outgoing = usage.get("output_tokens") or 0
         if not incoming and not outgoing:
             return None if usage.get("quality") in {"unknown", "partial"} else 0.0
+        if incoming and cache_read_tokens(usage) is None:
+            self.notes.add("Unknown input cache usage. Standard input rates were used.")
+            self.estimated = True
         vector = counts(usage)
         context_input = sum(value for key, value in vector.items() if key != "output")
         native = usage.get("source") == "official_claude_cli"
+        cumulative = (
+            metadata.get("cumulative_reconciliation")
+            or usage.get("scope") == "session_reconciliation"
+        )
         if native:
             totals = self.native_totals.setdefault(model, dict.fromkeys(vector, 0))
-            if metadata.get("cumulative_reconciliation"):
+            if cumulative:
                 # Final CLI totals omit TTL details. Reconcile aggregate writes,
                 # rather than billing every previous write again as a default TTL.
                 old = totals.copy()
@@ -139,38 +167,52 @@ class PriceLedger:
                 sum(v for k, v in vector.items() if k != "output") != incoming
                 or vector["output"] != outgoing
             ):
-                self.notes.add("Reconciliación de categorías de caché incompleta; coste parcial")
+                self.notes.add("Cache totals could not be reconciled. Cost is partial.")
                 return None
             self.requests[model, request_id] = current
             for k, v in vector.items():
                 totals[k] += v
-        if vector["cache_write"] and not (usage.get("raw") or {}).get("cache_creation"):
-            self.notes.add("Escrituras sin TTL explícito: tarifa predeterminada de la plantilla")
+        raw = usage.get("raw") or {}
+        if vector["cache_write"] and not (
+            raw.get("cache_creation")
+            or (raw.get("input_tokens_details") or {}).get("cache_write_tokens_details")
+        ):
+            self.notes.add("Cache lifetime was unspecified. The default cache write rate was used.")
+            self.estimated = True
+        if usage.get("source") == "official_codex_cli" and incoming:
+            self.notes.add(
+                "Native Codex reports input and cache reads. Other input is priced at the standard rate "
+                "because the client does not identify cache writes."
+            )
+            self.estimated = True
         long = rate.get("long_context", {})
         if (
             native
-            and metadata.get("cumulative_reconciliation")
+            and cumulative
             and long
             and context_input > long.get("threshold", float("inf"))
             and any(vector.values())
         ):
             self.notes.add(
-                "Uso acumulado de Claude sin contexto por respuesta para aplicar la tarifa de contexto largo; coste parcial"
+                "Claude reported cumulative usage without per-response context lengths. Long-context charges could not be calculated."
             )
             return None
         long_request = (context_input if native else incoming) > long.get("threshold", float("inf"))
-        total = 0.0
+        charges = {}
         for field, value in vector.items():
             if not value:
                 continue
             price = rate.get(field)
             if price is None:
-                self.notes.add(f"Sin tarifa {field} para {model}")
+                self.notes.add(f"No {field} rate for {model}")
                 return None
             multiplier = (
                 long.get("output_multiplier" if field == "output" else "input_multiplier", 1)
                 if long_request
                 else 1
             )
-            total += value * price * multiplier / 1e6
-        return total
+            charges[field] = value * price * multiplier / 1e6
+        for field, charge in charges.items():
+            self.priced_tokens[field] += vector[field]
+            self.category_usd[field] += charge
+        return sum(charges.values())

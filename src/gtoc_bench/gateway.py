@@ -11,9 +11,12 @@ from contextlib import aclosing
 
 import httpx
 
+from .activity_timing import provider_mark
 from .audit import ResponseTrace
 from .auth import ApiKeyCredential, AuthError, ChatGPTCredential, model_catalog
 from .config import inference_timeouts
+from .model_admission import ModelAdmission
+from .model_admission import policy as admission_policy
 from .provider_retry import retry_hint, retry_not_before, retry_seconds
 from .request_artifacts import save_requests
 from .storage import utc_now
@@ -62,12 +65,19 @@ def normalize_usage(raw, protocol, complete):
                 "output_tokens_details": raw.get("completion_tokens_details", {}),
             }
         tokens_in, tokens_out = count("input_tokens"), count("output_tokens")
-        cached = raw.get("input_tokens_details", {}).get("cached_tokens", 0)
-        reasoning = raw.get("output_tokens_details", {}).get("reasoning_tokens", 0)
+        details = raw.get("input_tokens_details")
+        cached = details.get("cached_tokens") if isinstance(details, dict) else None
+        if type(cached) is not int or not 0 <= cached <= tokens_in:
+            cached = None
+        details = raw.get("output_tokens_details")
+        reasoning = details.get("reasoning_tokens", 0) if isinstance(details, dict) else 0
     else:
         cached = count("cache_read_input_tokens")
         tokens_in = count("input_tokens") + cached + count("cache_creation_input_tokens")
-        tokens_out, reasoning = count("output_tokens"), None
+        tokens_out = count("output_tokens")
+        reasoning = (raw.get("output_tokens_details") or {}).get("thinking_tokens")
+        if type(reasoning) is not int or not 0 <= reasoning <= tokens_out:
+            reasoning = None
     return {
         "input_tokens": tokens_in,
         "output_tokens": tokens_out,
@@ -79,8 +89,11 @@ def normalize_usage(raw, protocol, complete):
 
 
 class UsageTracker:
-    def __init__(self, protocol):
+    def __init__(self, protocol, clock=None):
         self.protocol = protocol
+        self.clock = clock
+        self.reasoning_starts = {}
+        self.reasoning_intervals = []
         self.buffer = b""
         self.raw = {}
         self.complete = False
@@ -96,6 +109,13 @@ class UsageTracker:
         self.malformed_events = 0
 
     def observe(self, event):
+        if self.clock and (mark := provider_mark(event)):
+            key, started = mark
+            if isinstance(key, (int, str)):
+                if started:
+                    self.reasoning_starts.setdefault(key, self.clock())
+                elif key in self.reasoning_starts:
+                    self.reasoning_intervals.append((self.reasoning_starts.pop(key), self.clock()))
         kind = event.get("type", "")
         self.events += 1
         self.last_event = kind or None
@@ -295,10 +315,24 @@ class Gateway:
             },
         )
         self.slot = threading.Lock()
+        self.admission = ModelAdmission(config, store, budget) if admission_policy(config) else None
+        if self.admission:
+            self.store.write(
+                "model-admission.json",
+                {
+                    "policy": "antigravity_fifo",
+                    **self.admission.settings,
+                    "simultaneous_inferences": 1,
+                    "timeout_stops_run": False,
+                    "clock": "active_experiment_seconds",
+                    "control_workers_reserved": 4,
+                },
+            )
         self.active_lock = threading.Lock()
         self.loop = None
         self.active = None
         self.request_id = None
+        self.active_client_request_id = None
         self.cancellation = None
         self.closing = threading.Event()
         self.inflight = 0
@@ -428,17 +462,26 @@ class Gateway:
                 reason=self.budget.reason or "controller_shutdown",
                 upstream_cancellation_confirmed=False,
             )
+        self._cancel_active(self.budget.reason or "controller_shutdown")
+
+    def cancel_request(self, client_request_id):
+        """A disconnected SDK helper must not cancel another call or the run."""
+        if self.admission and self.admission.cancel(client_request_id):
+            self._cancel_active("client_disconnected", client_request_id)
+
+    def _cancel_active(self, reason, client_request_id=None):
         with self.active_lock:
+            if client_request_id is not None and client_request_id != self.active_client_request_id:
+                return
             if self.active is None or self.active.done() or self.cancellation is not None:
                 return
             task, loop = self.active, self.loop
-            if not self.transport_active:
-                # Backoff/accounting is not an open provider transport. Do not invent
-                # a cancellation after an EOF that was already observed and closed.
+            if not self.transport_active and client_request_id is None:
+                # Preserve the legacy global-close behavior between attempts.
                 loop.call_soon_threadsafe(task.cancel)
                 return
             self.cancellation = {
-                "reason": self.budget.reason or "controller_shutdown",
+                "reason": reason,
                 "requested_utc": utc_now(),
                 "requested_elapsed_seconds": self.store.elapsed(),
                 "upstream_cancellation_confirmed": False,
@@ -446,15 +489,22 @@ class Gateway:
             # Persist the request before task cancellation; cancel even if logging fails.
             try:
                 self.store.event(
-                    "model_cancel_requested", request_id=self.request_id, **self.cancellation
+                    "model_cancel_requested",
+                    request_id=self.request_id,
+                    client_request_id=self.active_client_request_id,
+                    transport_active=self.transport_active,
+                    **self.cancellation,
                 )
             finally:
                 loop.call_soon_threadsafe(task.cancel)
 
-    def watch_budget(self, finished):
+    def watch_budget(self, finished, ticket=None):
         while not finished.wait(0.05):
             if not self.budget.check():
                 self.cancel()
+                return
+            if ticket is not None and ticket.cancelled.is_set():
+                self._cancel_active("client_disconnected", ticket.client_id)
                 return
 
     def preflight(self):
@@ -566,8 +616,15 @@ class Gateway:
                 code=observation.get("timeout", {}).get("code", "incomplete_stream")
             )
 
-    def proxy(self, route, incoming, data, emit, client_request_id=None):
+    def receive(self, client_request_id, route):
+        return self.admission.reserve(client_request_id, route)
+
+    def proxy(self, route, incoming, data, emit, client_request_id=None, admission=None):
         client_request_id = client_request_id or uuid.uuid4().hex
+        if self.admission:
+            ticket = admission or self.receive(client_request_id, route)
+            self._fifo_proxy(ticket, route, incoming, data, emit)
+            return
         received = time.monotonic()
         received_active = self.budget.timeline_elapsed()
         self.store.event("model_request_received", client_request_id=client_request_id, route=route)
@@ -637,7 +694,84 @@ class Gateway:
         finally:
             self.slot.release()
 
-    def _proxy(self, route, incoming, data, emit, client_request_id):
+    def _fifo_proxy(self, ticket, route, incoming, data, emit):
+        outcome = "controller_error"
+        error_status = None
+        try:
+            reason = self.admission.wait(ticket, self.closing)
+            if reason:
+                outcome = reason
+                status = (
+                    429
+                    if reason == "local_model_queue_full"
+                    else 499
+                    if reason == "client_disconnected"
+                    else 503
+                )
+                self.store.event(
+                    "request_rejected",
+                    client_request_id=ticket.client_id,
+                    origin="gateway_admission",
+                    http_status=status,
+                    reason=reason,
+                    admission_sequence=ticket.sequence,
+                    queue_position=ticket.position,
+                    wait_seconds=time.monotonic() - ticket.received,
+                    active_wait_seconds=self.budget.timeline_elapsed() - ticket.active_received,
+                    active_request_id=self.request_id,
+                )
+                emit(
+                    status,
+                    {"Content-Type": "application/json", "Retry-After": "1"},
+                    json.dumps({"error": {"code": reason, "message": reason}}).encode(),
+                    True,
+                )
+                return
+            self.store.event(
+                "model_request_admitted",
+                client_request_id=ticket.client_id,
+                admission_sequence=ticket.sequence,
+                queue_position=ticket.position,
+                wait_seconds=time.monotonic() - ticket.received,
+                active_wait_seconds=self.budget.timeline_elapsed() - ticket.active_received,
+            )
+
+            def audited_emit(status, headers, chunk, end):
+                nonlocal error_status
+                if status >= 400:
+                    error_status = status
+                    self.store.event(
+                        "model_client_error",
+                        client_request_id=ticket.client_id,
+                        origin="model_gateway",
+                        http_status=status,
+                        response_body=chunk[:2048].decode(errors="replace"),
+                    )
+                emit(status, headers, chunk, end)
+
+            # This lock also protects event-loop shutdown. FIFO order is already
+            # reserved; no model worker competes for an unfair admission lock.
+            with self.slot:
+                self._proxy(route, incoming, data, audited_emit, ticket.client_id, ticket)
+            outcome = "model_http_error" if error_status else "completed"
+        finally:
+            if ticket.cancelled.is_set():
+                outcome = "client_disconnected"
+            elif self.closing.is_set() or self.budget.reason:
+                outcome = self.budget.reason or "controller_shutdown"
+            try:
+                self.store.event(
+                    "model_request_closed",
+                    client_request_id=ticket.client_id,
+                    admission_sequence=ticket.sequence,
+                    cause=outcome,
+                    http_status=error_status,
+                    admitted=ticket.admitted,
+                )
+            finally:
+                self.admission.finish(ticket)
+
+    def _proxy(self, route, incoming, data, emit, client_request_id, ticket=None):
         use_wait = (
             self.provider_wait is not None
             and self.config["recovery"].get("clock_policy") == "provider_wait"
@@ -720,7 +854,11 @@ class Gateway:
         finished = threading.Event()
         watcher = None
         try:
-            if self.closing.is_set() or not self.budget.check():
+            if (
+                self.closing.is_set()
+                or not self.budget.check()
+                or (ticket and ticket.cancelled.is_set())
+            ):
                 emit(
                     503,
                     {"Content-Type": "application/json"},
@@ -732,6 +870,7 @@ class Gateway:
                 self.loop = asyncio.new_event_loop()
             with self.active_lock:
                 self.cancellation = None
+                self.active_client_request_id = client_request_id
                 self.active = self.loop.create_task(
                     (self._resilient_attempts if use_wait else self._attempts)(
                         route,
@@ -744,7 +883,9 @@ class Gateway:
                         client_request_id,
                     )
                 )
-            watcher = threading.Thread(target=self.watch_budget, args=(finished,), daemon=True)
+            watcher = threading.Thread(
+                target=self.watch_budget, args=(finished, ticket), daemon=True
+            )
             watcher.start()
             self.loop.run_until_complete(self.active)
         except asyncio.CancelledError:
@@ -763,6 +904,7 @@ class Gateway:
                 self.loop.run_until_complete(self.loop.shutdown_asyncgens())
             with self.active_lock:
                 self.active, self.request_id = None, None
+                self.active_client_request_id = None
             self.inflight -= 1
 
     async def _resilient_attempts(
@@ -833,6 +975,8 @@ class Gateway:
                     client_body,
                     client_request_id,
                 )
+                if self.cancellation and self.cancellation["reason"] == "client_disconnected":
+                    return
                 failure = self.pending_provider_failure
                 if not self.budget.check() or self.closing.is_set():
                     break
@@ -942,6 +1086,15 @@ class Gateway:
         finally:
             if deadline_timer is not None:
                 deadline_timer.cancel()
+            if self.cancellation and self.cancellation["reason"] == "client_disconnected":
+                if self.provider_wait.suspended.is_set() and self.budget.check():
+                    await asyncio.to_thread(self.provider_wait.resume)
+                if began is not None:
+                    self.recovery_state(
+                        "cancelled",
+                        outcome="client_disconnected",
+                        continuation_requires_checkpoint=False,
+                    )
             if (
                 self.budget.stopped.is_set()
                 and not recovered.is_set()
@@ -1043,7 +1196,11 @@ class Gateway:
                 client_request_id=client_request_id,
                 model=body["model"],
             )
-            tracker, started, first_byte = UsageTracker(protocol), time.monotonic(), None
+            tracker, started, first_byte = (
+                UsageTracker(protocol, self.store.elapsed),
+                time.monotonic(),
+                None,
+            )
             first_event = None
             deadline = asyncio.timeout(self.timeout_policy["attempt_seconds"])
             observation = {
@@ -1404,6 +1561,7 @@ class Gateway:
                         None,
                     )
                 metadata["stream"] = observation
+                metadata["reasoning_intervals"] = tracker.reasoning_intervals
                 usage = tracker.usage()
                 if self.config["provider"].get("auth_method") == "antigravity":
                     usage.update(source="CLIProxyAPI_reported", upstream_verified=False)

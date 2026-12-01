@@ -188,7 +188,14 @@ def test_capture_read_budget_includes_binaries_and_reuses_cached_observations(
     assert not frames[-1]["truncated"]
 
 
-def test_delta_frames_reach_runner_with_redacted_blobs_and_all_submission_refs(tmp_path):
+@pytest.mark.parametrize(
+    ("shutdown_requested", "fatal", "stop_reason"),
+    [(True, None, None), (False, "Container transport closed", "infrastructure_failure")],
+    ids=["expected-shutdown", "transport-lost"],
+)
+def test_delta_frames_reach_runner_with_redacted_blobs_and_all_submission_refs(
+    tmp_path, shutdown_requested, fatal, stop_reason
+):
     runner = Runner(create_run(load_config(ROOT / "configs/codex.yaml"), tmp_path))
     try:
         runner.store.redact = lambda text: text.replace("synthetic-secret", "[REDACTED]")
@@ -212,8 +219,11 @@ def test_delta_frames_reach_runner_with_redacted_blobs_and_all_submission_refs(t
         )
         transport.seek(0)
         runner.process = type("Process", (), {"stdout": transport})()
+        if shutdown_requested:
+            runner.shutdown.set()
         runner.read()
-        assert runner.fatal is None
+        assert runner.fatal == fatal
+        assert runner.budget.reason == stop_reason
         refs = [
             json.loads((runner.path / f"snapshots/submissions/{sid}.json").read_text())
             for sid in ("s1", "s2")

@@ -1,0 +1,21 @@
+schema_version: 1
+purpose: development
+problem: gtoc12
+agent:
+  id: antigravity
+  version: 1.5.21
+model:
+  id: gemini-4-neon
+  reasoning: xhigh
+provider:
+  id: google
+  protocol: agy_events
+  auth_method: antigravity_subscription
+hardware:
+  cpus: 20
+  gpus: none
+budget:
+  wall_seconds: 28800
+  token_limit: null
+recovery:
+  clock_policy: continuous_wall
