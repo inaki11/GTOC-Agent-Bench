@@ -262,11 +262,8 @@ button.trend-key:hover, button.trend-key[aria-pressed="true"] { border-color: va
 .institution small { grid-row: 2; font-size: 12px; color: var(--ink-2); }
 .institution:hover strong { text-decoration: underline; text-underline-offset: 3px; }
 .author-list { grid-column: 2; grid-row: 3; align-self: start; display: grid; gap: 4px; margin: 7px 0 0; padding: 0; list-style: none; }
-.author-list a { color: var(--ink); font-size: 14px; }
-.author-list a, .acknowledgement a { text-underline-offset: 3px; text-decoration-color: var(--axis); }
-.author-list a:hover, .acknowledgement a:hover { text-decoration-color: currentColor; }
-.acknowledgement { margin: 18px 0 0; font-size: 13px; }
-.acknowledgement a { color: inherit; }
+.author-list a { color: var(--ink); font-size: 14px; text-underline-offset: 3px; text-decoration-color: var(--axis); }
+.author-list a:hover { text-decoration-color: currentColor; }
 .credits a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 @media (max-width: 900px) {
   .author-groups { grid-template-columns: 1fr; row-gap: 22px; }

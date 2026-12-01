@@ -111,8 +111,6 @@ def document(payload, title="GTOC-Bench Results"):
         '</header><main id="view"><noscript><p>Enable JavaScript to view the charts '
         'or download the <a href="summary.csv">summary CSV</a>.</p></noscript></main>'
         f'<footer class="report-footer">{author_credits()}'
-        '<p class="acknowledgement">We thank <a href="https://aeroastro.mit.edu/people/richard-linares/">'
-        'Richard Linares</a> of MIT AeroAstro.</p>'
         '<p id="consumption"></p></footer></div>'
         + data_block({**payload, "icons": ICONS, "agent_marks": AGENT_MARKS})
         + f"<script>{SCRIPT}</script></body></html>"
