@@ -7,6 +7,14 @@ optimization problems from the Global Trajectory Optimisation Competition (GTOC)
 
 [Summary CSV](https://gtoc-bench.com/summary.csv) · [Per-run results CSV](https://gtoc-bench.com/runs.csv)
 
+GTOC-Bench grew out of our earlier study of AI agents on GTOC 12.
+
+Del Campo Sánchez-Hermosilla, I., Cuervo, P., Rodriguez-Fernandez, V.,
+Armellin, R., & Yarndley, J. (2026). *Can LLMs Do Rocket Science? Exploring the
+Limits of Complex Reasoning with GTOC 12*. AIAA SciTech 2026 Forum.
+[DOI 10.2514/6.2026-2379](https://doi.org/10.2514/6.2026-2379) ·
+[Extended version on arXiv](https://arxiv.org/abs/2602.03630)
+
 ## How it works
 
 The main comparison has a hard limit of **8 hours per run** and uses **20 logical
