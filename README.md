@@ -9,13 +9,13 @@ Compare Codex, Claude Code and Antigravity across three missions. Each score
 uses the best valid solution found in eight hours. The index averages each
 system’s performance relative to the historical winners.
 
-Explore the highest-scoring solutions, source code and validation records.
+| Mission | Agent rankings | Best submission and code |
+| --- | --- | --- |
+| GTOC 11 · Dyson sphere construction | [GTOC 11 results](https://gtoc-bench.com/gtoc11/) | [GTOC 11 solution](https://gtoc-bench.com/best-solutions/gtoc11/) |
+| GTOC 12 · Sustainable asteroid mining | [GTOC 12 results](https://gtoc-bench.com/gtoc12/) | [GTOC 12 solution](https://gtoc-bench.com/best-solutions/gtoc12/) |
+| GTOC 13 · Robotic exploration of an exoplanetary system | [GTOC 13 results](https://gtoc-bench.com/gtoc13/) | [GTOC 13 solution](https://gtoc-bench.com/best-solutions/gtoc13/) |
 
-- [GTOC 11 · Dyson sphere construction](https://gtoc-bench.com/best-solutions/gtoc11/)
-- [GTOC 12 · Sustainable asteroid mining](https://gtoc-bench.com/best-solutions/gtoc12/)
-- [GTOC 13 · Robotic exploration of an exoplanetary system](https://gtoc-bench.com/best-solutions/gtoc13/)
-
-[Summary CSV](https://gtoc-bench.com/summary.csv) · [Per-run results CSV](https://gtoc-bench.com/runs.csv)
+[Methods and data](https://gtoc-bench.com/methods/) · [Summary CSV](https://gtoc-bench.com/summary.csv) · [Per-run results CSV](https://gtoc-bench.com/runs.csv)
 
 ## Earlier research
 
@@ -41,7 +41,8 @@ and shows progress by time, tokens, and estimated API cost.
 The historical rankings show where those scores would place among the original
 teams. Human teams had longer to work, and their scores can include bonuses for
 early submissions or weights based on other teams' results. GTOC-Bench uses
-fixed values for those factors.
+fixed values for those factors. For GTOC 13, the historical comparison applies
+the 2.5% day-28 bonus to agent scores. Raw validator scores stay unchanged.
 
 ## Problems
 
