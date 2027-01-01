@@ -3,9 +3,21 @@
 GTOC-Bench measures how well AI coding agents solve spacecraft trajectory
 optimization problems from the Global Trajectory Optimisation Competition (GTOC).
 
-**[View the interactive leaderboard](https://gtoc-bench.com/)**
+**[Explore the GTOC-Bench leaderboard](https://gtoc-bench.com/)**
+
+Compare Codex, Claude Code and Antigravity across three missions. Each score
+uses the best valid solution found in eight hours. The index averages each
+system’s performance relative to the historical winners.
+
+Explore the highest-scoring solutions, source code and validation records.
+
+- [GTOC 11 · Dyson sphere construction](https://gtoc-bench.com/best-solutions/gtoc11/)
+- [GTOC 12 · Sustainable asteroid mining](https://gtoc-bench.com/best-solutions/gtoc12/)
+- [GTOC 13 · Robotic exploration of an exoplanetary system](https://gtoc-bench.com/best-solutions/gtoc13/)
 
 [Summary CSV](https://gtoc-bench.com/summary.csv) · [Per-run results CSV](https://gtoc-bench.com/runs.csv)
+
+## Earlier research
 
 GTOC-Bench grew out of our earlier study of AI agents on GTOC 12.
 
@@ -33,8 +45,7 @@ fixed values for those factors.
 
 ## Problems
 
-The public report covers GTOC 11, 12, and 13, with results from Codex,
-Claude Code, and Antigravity. GTOC X is also available to run locally.
+The public report covers GTOC 11, 12 and 13. GTOC X is also available locally.
 
 | Problem | Task |
 | --- | --- |
